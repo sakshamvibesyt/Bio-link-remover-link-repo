@@ -34,16 +34,16 @@ from telethon.errors import FloodWaitError
 
 # ==================== BOT CONFIG ====================
 # Keep these variable names. Paste NEW credentials in the placeholders.
-BOT_TOKEN = "PASTE_NEW_BOTFATHER_TOKEN_HERE"
+BOT_TOKEN = "9261746924:AAHIr32TSch3hPEQYx1VlrACLJHn5J5Ddzs"
 OWNER_ID = 9282845729
 BOT_USERNAME = "@BioGuard_Robot"  # existing configured username
 API_ID = 33360675
-API_HASH = "PASTE_NEW_API_HASH_HERE"
+API_HASH = "adbbd2f9d5c3f08a1a0e2f41361f38db"
 STRING_SESSION = "PASTE_NEW_TELETHON_STRING_SESSION_HERE"
 OWNER_URL = "https://t.me/drama_404x"
 UPDATES_URL = "https://t.me/Dramaxabout"
 SUPPORT_URL = "https://t.me/+XinwhTorHMQ5MjJh"
-MONGODB_URI = "PASTE_MONGODB_URI_HERE"  # MongoDB Atlas connection string
+MONGODB_URI = "mongodb+srv://BIOLINKREMOVER:BIOLINKREMOVER@cluster0.dctouyj.mongodb.net/"  # MongoDB Atlas connection string
 MONGODB_DATABASE = "bioguard"
 DEFAULT_TAG_DELAY = 3
 JOIN_REQUEST_VERIFY_MINUTES = 30
