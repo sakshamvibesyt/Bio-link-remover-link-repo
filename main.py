@@ -10,6 +10,8 @@ import html
 import json
 import logging
 import re
+import secrets
+import random
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -19,11 +21,12 @@ from telegram import (
     ReactionTypeEmoji,
 )
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import TelegramError, RetryAfter
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
-    ChatMemberHandler, ContextTypes, filters,
+    ChatMemberHandler, ChatJoinRequestHandler, ContextTypes, filters,
 )
+from motor.motor_asyncio import AsyncIOMotorClient
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.functions.users import GetFullUserRequest
@@ -31,15 +34,19 @@ from telethon.errors import FloodWaitError
 
 # ==================== BOT CONFIG ====================
 # Keep these variable names. Paste NEW credentials in the placeholders.
-BOT_TOKEN = "9261746924:AAHIr32TSch3hPEQYx1VlrACLJHn5J5Ddzs"
+BOT_TOKEN = "PASTE_NEW_BOTFATHER_TOKEN_HERE"
 OWNER_ID = 9282845729
 BOT_USERNAME = "@BioGuard_Robot"  # existing configured username
 API_ID = 33360675
-API_HASH = "adbbd2f9d5c3f08a1a0e2f41361f38db"
+API_HASH = "PASTE_NEW_API_HASH_HERE"
 STRING_SESSION = "PASTE_NEW_TELETHON_STRING_SESSION_HERE"
 OWNER_URL = "https://t.me/drama_404x"
 UPDATES_URL = "https://t.me/Dramaxabout"
 SUPPORT_URL = "https://t.me/+XinwhTorHMQ5MjJh"
+MONGODB_URI = "PASTE_MONGODB_URI_HERE"  # MongoDB Atlas connection string
+MONGODB_DATABASE = "bioguard"
+DEFAULT_TAG_DELAY = 3
+JOIN_REQUEST_VERIFY_MINUTES = 30
 WELCOME_VIDEO_URL = "https://www.image2url.com/r2/default/videos/1797741596991-3d8b80b7-d822-48ed-9aab-d26fe1101ce3.mp4"
 # ==================================================
 
@@ -72,6 +79,8 @@ DEFAULTS = {
     "bio_cache": {},
     "default_mute_duration": DEFAULT_MUTE_DURATION,
     "scheduled_unmutes": [],
+    "group_members": {},
+    "pending_join_requests": {},
 }
 
 
@@ -95,6 +104,7 @@ def load_data():
 
 
 data = load_data()
+MONGO_MEMBERS = None
 
 
 def save_data():
@@ -128,6 +138,7 @@ def group_config(chat_id: int) -> dict:
         "approved_users": [],
         "warnings": {},
         "broadcast_optin": False,
+        "tag_delay": DEFAULT_TAG_DELAY,
     }
     changed = False
     for name, value in defaults.items():
@@ -137,6 +148,60 @@ def group_config(chat_id: int) -> dict:
     if changed:
         save_data()
     return cfg
+
+
+async def mongo_member_upsert(chat_id: int, user, status: str = "member"):
+    """Persist only the Telegram ID, display metadata, role and membership state."""
+    db = MONGO_MEMBERS
+    if db is not None:
+        try:
+            await db.update_one(
+                {"chat_id": int(chat_id), "user_id": int(user.id)},
+                {"$set": {"username": user.username, "first_name": user.first_name,
+                          "last_name": user.last_name, "status": status,
+                          "updated_at": datetime.now(timezone.utc)},
+                 "$setOnInsert": {"joined_at": datetime.now(timezone.utc)}},
+                upsert=True,
+            )
+            return
+        except Exception:
+            log.exception("MongoDB member upsert failed; using local fallback")
+    group_members = data.setdefault("group_members", {}).setdefault(str(chat_id), {})
+    record = group_members.setdefault(str(user.id), {})
+    record.update({"user_id": int(user.id), "username": user.username,
+                   "first_name": user.first_name, "last_name": user.last_name,
+                   "status": status, "updated_at": int(datetime.now(timezone.utc).timestamp())})
+    record.setdefault("joined_at", int(datetime.now(timezone.utc).timestamp()))
+    save_data()
+
+
+async def get_saved_members(chat_id: int):
+    db = MONGO_MEMBERS
+    if db is not None:
+        try:
+            cursor = db.find({"chat_id": int(chat_id), "status": {"$in": ["member", "administrator", "creator"]}})
+            return await cursor.to_list(length=10000)
+        except Exception:
+            log.exception("MongoDB member query failed; using local fallback")
+    return list(data.setdefault("group_members", {}).get(str(chat_id), {}).values())
+
+
+def quoted(text: str) -> str:
+    return "🛡️ <b>BIO GUARD</b>\n<blockquote>" + text + "</blockquote>"
+
+
+async def bot_reply(message, text, *args, **kwargs):
+    """Consistent quote-style formatting for all ordinary bot replies."""
+    if isinstance(text, str) and "<blockquote>" not in text:
+        parse_mode = kwargs.get("parse_mode")
+        if parse_mode is None:
+            text = quoted(html.escape(text))
+            kwargs["parse_mode"] = ParseMode.HTML
+        elif parse_mode == ParseMode.HTML:
+            text = quoted(text)
+        elif parse_mode == ParseMode.MARKDOWN:
+            text = "> " + text.replace("\n", "\n> ")
+    return await message.reply_text(text, *args, **kwargs)
 
 
 def mention_html(user) -> str:
@@ -226,7 +291,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.set_message_reaction(chat.id, msg.message_id, reaction=[ReactionTypeEmoji("🦄")], is_big=True)
         except Exception:
             pass
-        loading = await msg.reply_text("🦄 <b>BIO GUARD</b>\n<blockquote>Checking your access <code>▰▱▱▱</code></blockquote>", parse_mode=ParseMode.HTML)
+        loading = await bot_reply(msg, "🦄 <b>BIO GUARD</b>\n<blockquote>Checking your access <code>▰▱▱▱</code></blockquote>", parse_mode=ParseMode.HTML)
         await asyncio.sleep(0.25)
         if not await joined_all(user.id, context):
             await loading.edit_text(
@@ -243,7 +308,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         await send_welcome(chat.id, user, context)
     else:
-        await msg.reply_text("🦄 <b>BIO GUARD IS ACTIVE</b>\n<blockquote>Protection is standing by in this group.\nUse /help to view group-admin commands.</blockquote>", parse_mode=ParseMode.HTML)
+        await bot_reply(msg, "🦄 <b>BIO GUARD IS ACTIVE</b>\n<blockquote>Protection is standing by in this group.\nUse /help to view group-admin commands.</blockquote>", parse_mode=ParseMode.HTML)
 
 
 async def check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -279,14 +344,19 @@ HELP_TEXT = (
     "<code>/approvelist</code> — list approved users\n"
     "<code>/unwarn</code> — clear a user's warnings\n"
     "<code>/unmute</code> — unmute a user\n"
-    "<code>/config</code> — view this group's settings\n\n"
+    "<code>/config</code> — view this group's settings\n"
+    "<code>/tagall your message</code> — tag saved group members\n"
+    "<code>/Utag your message</code> — tag normal members only\n"
+    "<code>/atag your message</code> — tag group admins only\n"
+    "<code>/tagdelay 2</code> — set delay between tag messages\n"
+    "<code>/canceltags</code> — stop active tagging\n\n"
     "<blockquote>Admin commands work separately in each group and are checked against that group's admins. The bot owner can manage every group.</blockquote>\n"
     "<i>For moderation, make the bot an admin with Delete Messages and Restrict Members permissions.</i>"
 )
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(HELP_TEXT, parse_mode=ParseMode.HTML)
+    await bot_reply(update.effective_message, HELP_TEXT, parse_mode=ParseMode.HTML)
 
 
 # -------------------- OWNER PANEL --------------------
@@ -320,9 +390,9 @@ def panel_text():
 
 async def panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
-        await update.effective_message.reply_text("⛔ Only the bot owner can open this panel.")
+        await bot_reply(update.effective_message, "⛔ Only the bot owner can open this panel.")
         return
-    await update.effective_message.reply_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_keyboard())
+    await bot_reply(update.effective_message, panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_keyboard())
 
 
 async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -452,31 +522,31 @@ async def panel_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state == "default_duration":
         seconds = await parse_duration(raw)
         if not seconds:
-            await update.effective_message.reply_text("Invalid duration. Example: 30m or 2h.")
+            await bot_reply(update.effective_message, "Invalid duration. Example: 30m or 2h.")
             return
         data["default_mute_duration"] = seconds
         save_data()
         context.user_data.pop("panel_wait", None)
-        await update.effective_message.reply_text(f"✅ Default mute duration set to {seconds}s. New groups will use this default.")
+        await bot_reply(update.effective_message, f"✅ Default mute duration set to {seconds}s. New groups will use this default.")
         return
     if state in ("group_warn", "group_duration", "group_delete"):
         gid = int(context.user_data.get("panel_group_id", 0))
         cfg = group_config(gid)
         if state == "group_warn":
             if not raw.isdigit() or not 1 <= int(raw) <= 20:
-                await update.effective_message.reply_text("Enter a number from 1 to 20."); return
+                await bot_reply(update.effective_message, "Enter a number from 1 to 20."); return
             cfg["warn_limit"] = int(raw)
         elif state == "group_duration":
             seconds = await parse_duration(raw)
             if not seconds:
-                await update.effective_message.reply_text("Invalid duration. Example: 30m or 2h."); return
+                await bot_reply(update.effective_message, "Invalid duration. Example: 30m or 2h."); return
             cfg["mute_duration"] = seconds
         else:
             if not raw.isdigit() or not 10 <= int(raw) <= 120:
-                await update.effective_message.reply_text("Enter 10 to 120 seconds."); return
+                await bot_reply(update.effective_message, "Enter 10 to 120 seconds."); return
             cfg["warning_delete_seconds"] = int(raw)
         save_data(); context.user_data.pop("panel_wait", None)
-        await update.effective_message.reply_text(group_panel_text(gid, cfg), parse_mode=ParseMode.HTML, reply_markup=group_panel_keyboard(gid, cfg))
+        await bot_reply(update.effective_message, group_panel_text(gid, cfg), parse_mode=ParseMode.HTML, reply_markup=group_panel_keyboard(gid, cfg))
         return
     await broadcast_input(update, context)
 
@@ -486,7 +556,7 @@ async def set_welcome_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
         return
     if not context.args:
-        await update.effective_message.reply_text("Usage: /setwelcomevideo VIDEO_URL or /setwelcomevideo off")
+        await bot_reply(update.effective_message, "Usage: /setwelcomevideo VIDEO_URL or /setwelcomevideo off")
         return
     value = context.args[0]
     if value.lower() == "off":
@@ -496,10 +566,10 @@ async def set_welcome_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data["welcome_video"] = value
         data["welcome_video_disabled"] = False
     else:
-        await update.effective_message.reply_text("Please provide a valid http/https URL.")
+        await bot_reply(update.effective_message, "Please provide a valid http/https URL.")
         return
     save_data()
-    await update.effective_message.reply_text("✅ Welcome video setting updated.")
+    await bot_reply(update.effective_message, "✅ Welcome video setting updated.")
 
 
 async def set_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -507,84 +577,84 @@ async def set_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     msg = update.effective_message.reply_to_message
     if not msg or not msg.sticker:
-        await update.effective_message.reply_text("Reply to a Telegram sticker with /setsticker.")
+        await bot_reply(update.effective_message, "Reply to a Telegram sticker with /setsticker.")
         return
     data["welcome_sticker"] = msg.sticker.file_id
     save_data()
-    await update.effective_message.reply_text("✅ Welcome sticker saved.")
+    await bot_reply(update.effective_message, "✅ Welcome sticker saved.")
 
 
 async def add_fsub(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
         return
     if len(context.args) < 2 or not context.args[0].lstrip("-").isdigit() or not valid_http_url(context.args[1]):
-        await update.effective_message.reply_text("Usage: /addfsub CHAT_ID INVITE_URL")
+        await bot_reply(update.effective_message, "Usage: /addfsub CHAT_ID INVITE_URL")
         return
     chat_id, invite = int(context.args[0]), context.args[1]
     try:
         target = await context.bot.get_chat(chat_id)
         bot_member = await context.bot.get_chat_member(chat_id, (await context.bot.get_me()).id)
         if bot_member.status not in ("administrator", "creator"):
-            await update.effective_message.reply_text("❌ Bot ko required channel/group mein admin banao, phir dobara try karo.")
+            await bot_reply(update.effective_message, "❌ Bot ko required channel/group mein admin banao, phir dobara try karo.")
             return
         item = {"chat_id": chat_id, "invite_url": invite, "title": target.title or target.username or str(chat_id)}
         data["force_join"] = [x for x in data["force_join"] if int(x.get("chat_id", 0)) != chat_id]
         data["force_join"].append(item)
         save_data()
-        await update.effective_message.reply_text(f"✅ Force Join added: {html.escape(item['title'])}", parse_mode=ParseMode.HTML)
+        await bot_reply(update.effective_message, f"✅ Force Join added: {html.escape(item['title'])}", parse_mode=ParseMode.HTML)
     except TelegramError as exc:
-        await update.effective_message.reply_text(f"Couldn't verify that channel. Check chat ID, invite URL and bot admin access.\n{html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+        await bot_reply(update.effective_message, f"Couldn't verify that channel. Check chat ID, invite URL and bot admin access.\n{html.escape(str(exc))}", parse_mode=ParseMode.HTML)
 
 
 async def remove_fsub(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
         return
     if not context.args or not context.args[0].lstrip("-").isdigit():
-        await update.effective_message.reply_text("Usage: /removefsub CHAT_ID")
+        await bot_reply(update.effective_message, "Usage: /removefsub CHAT_ID")
         return
     cid = int(context.args[0])
     before = len(data["force_join"])
     data["force_join"] = [x for x in data["force_join"] if int(x.get("chat_id", 0)) != cid]
     save_data()
-    await update.effective_message.reply_text("✅ Removed." if len(data["force_join"]) < before else "That chat ID wasn't in the list.")
+    await bot_reply(update.effective_message, "✅ Removed." if len(data["force_join"]) < before else "That chat ID wasn't in the list.")
 
 
 async def fsub_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
         return
     if not data["force_join"]:
-        await update.effective_message.reply_text("No force-join channels configured.")
+        await bot_reply(update.effective_message, "No force-join channels configured.")
         return
     lines = ["🔗 <b>FORCE JOIN LIST</b>"]
     for i, item in enumerate(data["force_join"], 1):
         lines.append(f"{i}. {html.escape(item.get('title','Channel'))} — <code>{item.get('chat_id')}</code>")
-    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await bot_reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def protection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Legacy owner command retained alongside the interactive panel."""
     if not is_owner(update.effective_user.id):
-        await update.effective_message.reply_text("⛔ Only the bot owner can change global protection.")
+        await bot_reply(update.effective_message, "⛔ Only the bot owner can change global protection.")
         return
     if not context.args or context.args[0].lower() not in ("on", "off"):
-        await update.effective_message.reply_text("Usage: /protection on|off")
+        await bot_reply(update.effective_message, "Usage: /protection on|off")
         return
     data["protection"] = context.args[0].lower() == "on"
     save_data()
-    await update.effective_message.reply_text("🛡️ Global protection " + ("enabled." if data["protection"] else "disabled."))
+    await bot_reply(update.effective_message, "🛡️ Global protection " + ("enabled." if data["protection"] else "disabled."))
 
 
 async def whitelist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
         return
     if not context.args or not context.args[0].isdigit():
-        await update.effective_message.reply_text("Usage: /whitelist USER_ID")
+        await bot_reply(update.effective_message, "Usage: /whitelist USER_ID")
         return
     uid = int(context.args[0])
     if uid not in data["whitelist"]:
         data["whitelist"].append(uid)
         save_data()
-    await update.effective_message.reply_text("✅ User added to global whitelist.")
+    await bot_reply(update.effective_message, "✅ User added to global whitelist.")
 
 
 # -------------------- GROUP ADMIN TOOLS --------------------
@@ -603,7 +673,7 @@ async def is_group_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def require_group_admin(update, context):
     if not await is_group_admin(update, context):
-        await update.effective_message.reply_text("⛔ Ye command sirf group admins use kar sakte hain.")
+        await bot_reply(update.effective_message, "⛔ Ye command sirf group admins use kar sakte hain.")
         return False
     return True
 
@@ -611,54 +681,54 @@ async def require_group_admin(update, context):
 async def antilink(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     if not context.args or context.args[0].lower() not in ("on", "off"):
-        await update.effective_message.reply_text("Usage: /antilink on|off"); return
+        await bot_reply(update.effective_message, "Usage: /antilink on|off"); return
     cfg = group_config(update.effective_chat.id)
     cfg["antilink"] = context.args[0].lower() == "on"; save_data()
-    await update.effective_message.reply_text("🔗 Antilink " + ("enabled." if cfg["antilink"] else "disabled."))
+    await bot_reply(update.effective_message, "🔗 Antilink " + ("enabled." if cfg["antilink"] else "disabled."))
 
 
 async def antibio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     if not context.args or context.args[0].lower() not in ("on", "off"):
-        await update.effective_message.reply_text("Usage: /antibiolink on|off"); return
+        await bot_reply(update.effective_message, "Usage: /antibiolink on|off"); return
     cfg = group_config(update.effective_chat.id)
     cfg["antibio_link"] = context.args[0].lower() == "on"; save_data()
-    await update.effective_message.reply_text("🛡️ <b>BIO-LINK SETTING</b>\n<blockquote>🧬 Bio-link protection " + ("enabled." if cfg["antibio_link"] else "disabled.") + "</blockquote>")
+    await bot_reply(update.effective_message, "🛡️ <b>BIO-LINK SETTING</b>\n<blockquote>🧬 Bio-link protection " + ("enabled." if cfg["antibio_link"] else "disabled.") + "</blockquote>")
 
 
 async def setwarn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     if not context.args or not context.args[0].isdigit() or not 1 <= int(context.args[0]) <= 20:
-        await update.effective_message.reply_text("Usage: /setwarn 3 (1–20)"); return
+        await bot_reply(update.effective_message, "Usage: /setwarn 3 (1–20)"); return
     cfg = group_config(update.effective_chat.id); cfg["warn_limit"] = int(context.args[0]); save_data()
-    await update.effective_message.reply_text(f"✅ Warning limit set to {cfg['warn_limit']}.")
+    await bot_reply(update.effective_message, f"✅ Warning limit set to {cfg['warn_limit']}.")
 
 
 async def setwarndel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     if not context.args or not context.args[0].isdigit() or not 10 <= int(context.args[0]) <= 120:
-        await update.effective_message.reply_text("Usage: /setwarndel 45 (10–120 seconds)"); return
+        await bot_reply(update.effective_message, "Usage: /setwarndel 45 (10–120 seconds)"); return
     cfg = group_config(update.effective_chat.id); cfg["warning_delete_seconds"] = int(context.args[0]); save_data()
-    await update.effective_message.reply_text(f"✅ Warning reply auto-delete set to {cfg['warning_delete_seconds']}s.")
+    await bot_reply(update.effective_message, f"✅ Warning reply auto-delete set to {cfg['warning_delete_seconds']}s.")
 
 
 async def setaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     if not context.args or context.args[0].lower() not in ("mute", "kick", "ban"):
-        await update.effective_message.reply_text("Usage: /setaction mute|kick|ban"); return
+        await bot_reply(update.effective_message, "Usage: /setaction mute|kick|ban"); return
     cfg = group_config(update.effective_chat.id); cfg["action"] = context.args[0].lower(); save_data()
-    await update.effective_message.reply_text(f"✅ Action after {cfg['warn_limit']} warnings: {cfg['action']}.")
+    await bot_reply(update.effective_message, f"✅ Action after {cfg['warn_limit']} warnings: {cfg['action']}.")
 
 
 async def setmuteduration(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     if not context.args:
-        await update.effective_message.reply_text("Usage: /setmuteduration 30m (examples: 45s, 30m, 2h, 1d)"); return
+        await bot_reply(update.effective_message, "Usage: /setmuteduration 30m (examples: 45s, 30m, 2h, 1d)"); return
     seconds = await parse_duration(context.args[0])
     if not seconds:
-        await update.effective_message.reply_text("Invalid duration. Use 45s, 30m, 2h or 1d."); return
+        await bot_reply(update.effective_message, "Invalid duration. Use 45s, 30m, 2h or 1d."); return
     cfg = group_config(update.effective_chat.id); cfg["mute_duration"] = seconds; save_data()
-    await update.effective_message.reply_text(f"✅ Auto-unmute duration set to {seconds}s.")
+    await bot_reply(update.effective_message, f"✅ Auto-unmute duration set to {seconds}s.")
 
 
 async def resolve_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -689,38 +759,38 @@ async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     target = await resolve_target(update, context)
     if not target:
-        await update.effective_message.reply_text("Reply to a user or use /approve USER_ID or @username."); return
+        await bot_reply(update.effective_message, "Reply to a user or use /approve USER_ID or @username."); return
     cfg = group_config(update.effective_chat.id)
     if target.id not in cfg["approved_users"]: cfg["approved_users"].append(target.id)
-    save_data(); await update.effective_message.reply_text(f"✅ {mention_html(target)} approved in this group.", parse_mode=ParseMode.HTML)
+    save_data(); await bot_reply(update.effective_message, f"✅ {mention_html(target)} approved in this group.", parse_mode=ParseMode.HTML)
 
 
 async def unapprove(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     target = await resolve_target(update, context)
     if not target:
-        await update.effective_message.reply_text("Reply to a user or use /unapprove USER_ID or @username."); return
+        await bot_reply(update.effective_message, "Reply to a user or use /unapprove USER_ID or @username."); return
     cfg = group_config(update.effective_chat.id)
     cfg["approved_users"] = [x for x in cfg["approved_users"] if x != target.id]
-    save_data(); await update.effective_message.reply_text(f"✅ {mention_html(target)} removed from approved list.", parse_mode=ParseMode.HTML)
+    save_data(); await bot_reply(update.effective_message, f"✅ {mention_html(target)} removed from approved list.", parse_mode=ParseMode.HTML)
 
 
 async def approvelist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     cfg = group_config(update.effective_chat.id)
     if not cfg["approved_users"]:
-        await update.effective_message.reply_text("No approved users in this group."); return
+        await bot_reply(update.effective_message, "No approved users in this group."); return
     lines = ["<b>APPROVED USERS</b>"] + [f"• <code>{uid}</code>" for uid in cfg["approved_users"]]
-    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await bot_reply(update.effective_message, "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def unwarn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     target = await resolve_target(update, context)
     if not target:
-        await update.effective_message.reply_text("Reply to a user or use /unwarn USER_ID or @username."); return
+        await bot_reply(update.effective_message, "Reply to a user or use /unwarn USER_ID or @username."); return
     cfg = group_config(update.effective_chat.id); cfg["warnings"].pop(str(target.id), None); save_data()
-    await update.effective_message.reply_text(f"✅ Warnings reset for {mention_html(target)}.", parse_mode=ParseMode.HTML)
+    await bot_reply(update.effective_message, f"✅ Warnings reset for {mention_html(target)}.", parse_mode=ParseMode.HTML)
 
 
 async def restore_chat_permissions(bot, chat_id: int, user_id: int):
@@ -745,22 +815,22 @@ async def unmute(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     target = await resolve_target(update, context)
     if not target:
-        await update.effective_message.reply_text("Reply to a muted user or use /unmute USER_ID or @username."); return
+        await bot_reply(update.effective_message, "Reply to a muted user or use /unmute USER_ID or @username."); return
     try:
         await unmute_user(update.effective_chat.id, target.id, context)
         await clear_scheduled_unmute(update.effective_chat.id, target.id)
         if context.job_queue:
             for job in context.job_queue.get_jobs_by_name(f"unmute:{update.effective_chat.id}:{target.id}"):
                 job.schedule_removal()
-        await update.effective_message.reply_text(f"🔊 {mention_html(target)} has been unmuted.", parse_mode=ParseMode.HTML)
+        await bot_reply(update.effective_message, f"🔊 {mention_html(target)} has been unmuted.", parse_mode=ParseMode.HTML)
     except TelegramError as exc:
-        await update.effective_message.reply_text(f"Could not unmute user. Check bot's Restrict Members permission.\n{html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+        await bot_reply(update.effective_message, f"Could not unmute user. Check bot's Restrict Members permission.\n{html.escape(str(exc))}", parse_mode=ParseMode.HTML)
 
 
 async def config_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     cfg = group_config(update.effective_chat.id)
-    await update.effective_message.reply_text(
+    await bot_reply(update.effective_message, 
         "🛡️ <b>THIS GROUP'S CONFIG</b>\n<blockquote>"
         f"Antilink: <b>{'ON' if cfg['antilink'] else 'OFF'}</b>\n"
         f"Bio-link protection: <b>{'ON' if cfg['antibio_link'] else 'OFF'}</b>\n"
@@ -776,36 +846,36 @@ async def config_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def broadcast_optin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     if not context.args or context.args[0].lower() not in ("on", "off"):
-        await update.effective_message.reply_text("Usage: /broadcastoptin on|off"); return
+        await bot_reply(update.effective_message, "Usage: /broadcastoptin on|off"); return
     cfg = group_config(update.effective_chat.id); cfg["broadcast_optin"] = context.args[0].lower() == "on"; save_data()
-    await update.effective_message.reply_text("📣 Group broadcast opt-in " + ("enabled." if cfg["broadcast_optin"] else "disabled."))
+    await bot_reply(update.effective_message, "📣 Group broadcast opt-in " + ("enabled." if cfg["broadcast_optin"] else "disabled."))
 
 
 async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if uid not in data["broadcast_users"]: data["broadcast_users"].append(uid)
-    save_data(); await update.effective_message.reply_text("✅ You opted in to BIO GUARD updates. Use /unsubscribe anytime.")
+    save_data(); await bot_reply(update.effective_message, "✅ You opted in to BIO GUARD updates. Use /unsubscribe anytime.")
 
 
 async def unsubscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     data["broadcast_users"] = [x for x in data["broadcast_users"] if x != uid]
-    save_data(); await update.effective_message.reply_text("✅ You have been removed from the broadcast list.")
+    save_data(); await bot_reply(update.effective_message, "✅ You have been removed from the broadcast list.")
 
 
 # -------------------- BROADCAST WIZARD --------------------
 async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
-        await update.effective_message.reply_text("⛔ Only owner can broadcast."); return
+        await bot_reply(update.effective_message, "⛔ Only owner can broadcast."); return
     context.user_data["broadcast_state"] = "content"
     context.user_data.pop("broadcast_message", None)
-    await update.effective_message.reply_text("📣 Send text, photo, video or animation for broadcast. /cancel to stop.")
+    await bot_reply(update.effective_message, "📣 Send text, photo, video or animation for broadcast. /cancel to stop.")
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("broadcast_state", None); context.user_data.pop("broadcast_message", None)
     context.user_data.pop("panel_wait", None)
-    await update.effective_message.reply_text("Cancelled.")
+    await bot_reply(update.effective_message, "Cancelled.")
 
 
 async def broadcast_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -814,26 +884,26 @@ async def broadcast_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if state == "content":
         if not (msg.text or msg.photo or msg.video or msg.animation):
-            await msg.reply_text("Please send text, photo, video or animation."); return
+            await bot_reply(msg, "Please send text, photo, video or animation."); return
         context.user_data["broadcast_message"] = (msg.chat_id, msg.message_id)
         context.user_data["broadcast_state"] = "button"
-        await msg.reply_text("Optional URL button? Send `Button Text | https://example.com` or type `skip`.", parse_mode=ParseMode.MARKDOWN)
+        await bot_reply(msg, "Optional URL button? Send `Button Text | https://example.com` or type `skip`.", parse_mode=ParseMode.MARKDOWN)
     elif state == "button":
         button = None
         value = (msg.text or "").strip()
         if value.lower() != "skip":
             if "|" not in value:
-                await msg.reply_text("Format: Button Text | https://example.com (or `skip`)."); return
+                await bot_reply(msg, "Format: Button Text | https://example.com (or `skip`)."); return
             label, url = [x.strip() for x in value.split("|", 1)]
             if not label or not valid_http_url(url):
-                await msg.reply_text("Invalid button text or URL. Try again."); return
+                await bot_reply(msg, "Invalid button text or URL. Try again."); return
             button = {"text": label[:60], "url": url}
         context.user_data["broadcast_button"] = button
         context.user_data["broadcast_state"] = "confirm"
         source_chat, source_msg = context.user_data["broadcast_message"]
         markup = InlineKeyboardMarkup([[InlineKeyboardButton(button["text"], url=button["url"])]] ) if button else None
         await context.bot.copy_message(msg.chat_id, source_chat, source_msg, reply_markup=markup)
-        await msg.reply_text("Preview above. Confirm broadcast?", reply_markup=InlineKeyboardMarkup([
+        await bot_reply(msg, "Preview above. Confirm broadcast?", reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ Send", callback_data="broadcast:confirm"), InlineKeyboardButton("❌ Cancel", callback_data="broadcast:cancel")]
         ]))
 
@@ -871,6 +941,157 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await q.edit_message_text(f"✅ Broadcast finished.\nSent: {sent}\nFailed: {failed}")
 
 
+# -------------------- JOIN REQUEST VERIFICATION --------------------
+async def join_request_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    request = update.chat_join_request
+    if not request:
+        return
+    chat, user = request.chat, request.from_user
+    if chat.type in ("group", "supergroup"):
+        if chat.id not in data["groups"]:
+            data["groups"].append(chat.id)
+    elif chat.type == "channel":
+        if chat.id not in data.setdefault("channels", []):
+            data["channels"].append(chat.id)
+    token = secrets.token_hex(5)
+    a, b = random.randint(2, 9), random.randint(2, 9)
+    answer = a + b
+    options = list({answer, answer + random.choice([1, 2]), max(0, answer - 1), answer + 3})
+    random.shuffle(options)
+    data.setdefault("pending_join_requests", {})[token] = {
+        "chat_id": int(chat.id), "user_id": int(user.id), "answer": answer,
+        "expires": int(datetime.now(timezone.utc).timestamp()) + JOIN_REQUEST_VERIFY_MINUTES * 60,
+        "chat_title": chat.title or "the requested chat",
+    }
+    save_data()
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(str(option), callback_data=f"jr:{token}:{option}") for option in options]])
+    try:
+        await context.bot.send_message(
+            user.id,
+            quoted(f"<b>Join request verification</b>\n\nYou requested to join <b>{html.escape(chat.title or 'this chat')}</b>.\n\nSolve this quick check: <b>{a} + {b} = ?</b>\n\nYour request will be approved only after the correct answer. This check expires in {JOIN_REQUEST_VERIFY_MINUTES} minutes."),
+            parse_mode=ParseMode.HTML, reply_markup=keyboard,
+        )
+    except TelegramError as exc:
+        log.info("Could not DM join-request user %s: %s", user.id, exc)
+        # Telegram does not allow unsolicited DMs; leave the request pending.
+
+
+async def join_request_verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    try:
+        _, token, raw_answer = query.data.split(":", 2)
+        item = data.get("pending_join_requests", {}).get(token)
+        if not item or int(item["user_id"]) != query.from_user.id:
+            await query.answer("This verification is not for your account.", show_alert=True)
+            return
+        if int(datetime.now(timezone.utc).timestamp()) > int(item["expires"]):
+            data["pending_join_requests"].pop(token, None); save_data()
+            await query.answer("Verification expired. Send a new join request.", show_alert=True)
+            return
+        if int(raw_answer) != int(item["answer"]):
+            await query.answer("Not quite. Try the correct answer.", show_alert=True)
+            return
+        await context.bot.approve_chat_join_request(int(item["chat_id"]), int(item["user_id"]))
+        data["pending_join_requests"].pop(token, None); save_data()
+        await query.answer("Verified! Your join request is approved.", show_alert=True)
+        await query.edit_message_text(quoted("<b>Verification successful!</b>\nYour join request has been approved. Welcome! 🎉"), parse_mode=ParseMode.HTML)
+    except TelegramError as exc:
+        log.warning("Join request approval failed: %s", exc)
+        await query.answer("Approval failed. Please contact a group/channel admin.", show_alert=True)
+
+
+# -------------------- TAG ALL --------------------
+async def tag_members(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not msg or not chat or chat.type not in ("group", "supergroup") or not user:
+        if msg: await bot_reply(msg, quoted("This command works only inside groups."), parse_mode=ParseMode.HTML)
+        return
+    if not await is_group_admin(update, context):
+        await bot_reply(msg, quoted("Only this group's admins can use tagging commands."), parse_mode=ParseMode.HTML)
+        return
+    command_args = context.args or (msg.text.split()[1:] if msg.text and len(msg.text.split()) > 1 else [])
+    custom_text = " ".join(command_args).strip() or "Please check the group message."
+    members = await get_saved_members(chat.id)
+    if not members:
+        await bot_reply(msg, quoted("No saved members yet. Members will be recorded as they join after the bot is added."), parse_mode=ParseMode.HTML)
+        return
+    admins = await context.bot.get_chat_administrators(chat.id)
+    admin_ids = {int(x.user.id) for x in admins}
+    selected = []
+    for record in members:
+        uid = int(record.get("user_id", 0))
+        if not uid or uid == context.bot.id or record.get("status") == "left":
+            continue
+        is_admin = uid in admin_ids or record.get("status") in ("administrator", "creator")
+        if mode == "users" and is_admin: continue
+        if mode == "admins" and not is_admin: continue
+        selected.append(record)
+    if not selected:
+        await bot_reply(msg, quoted("No matching saved members were found."), parse_mode=ParseMode.HTML)
+        return
+    delay = max(3, min(30, int(group_config(chat.id).get("tag_delay", DEFAULT_TAG_DELAY))))
+    progress = await bot_reply(msg, quoted(f"Tagging queued for <b>{len(selected)}</b> members.\nDelay: <b>{delay}s</b> per message."), parse_mode=ParseMode.HTML)
+    context.application.create_task(run_tagging(chat.id, msg.message_id, selected, custom_text, delay, progress, context))
+
+
+async def run_tagging(chat_id, reply_to_message_id, selected, custom_text, delay, progress, context):
+    sent = failed = 0
+    for record in selected:
+        if context.application.bot_data.get(f"tag_cancel:{chat_id}"):
+            break
+        uid = int(record["user_id"])
+        display = record.get("first_name") or record.get("username") or "Member"
+        safe_display = html.escape(str(display))
+        mention = f'<a href="tg://user?id={uid}">{safe_display}</a>'
+        body = quoted(f"🔔 <b>GROUP NOTIFICATION</b>\n\nHello {mention}!\n\n{html.escape(custom_text)}")
+        try:
+            await context.bot.send_message(chat_id, body, parse_mode=ParseMode.HTML, reply_to_message_id=reply_to_message_id, allow_sending_without_reply=True)
+            sent += 1
+        except RetryAfter as exc:
+            wait_seconds = float(getattr(exc, "retry_after", delay)) + 1
+            log.warning("Tagging rate limited in %s; pausing %.1fs", chat_id, wait_seconds)
+            await asyncio.sleep(wait_seconds)
+            try:
+                await context.bot.send_message(chat_id, body, parse_mode=ParseMode.HTML, reply_to_message_id=reply_to_message_id, allow_sending_without_reply=True)
+                sent += 1
+            except TelegramError as retry_exc:
+                failed += 1
+                log.info("Tag retry failed for %s in %s: %s", uid, chat_id, retry_exc)
+        except TelegramError as exc:
+            failed += 1
+            log.info("Tag message failed for %s in %s: %s", uid, chat_id, exc)
+        await asyncio.sleep(delay)
+    cancelled = bool(context.application.bot_data.pop(f"tag_cancel:{chat_id}", False))
+    try:
+        suffix = "\nStopped by an admin." if cancelled else ""
+        await progress.edit_text(quoted(f"Tagging finished.{suffix}\nSent: <b>{sent}</b>\nFailed: <b>{failed}</b>"), parse_mode=ParseMode.HTML)
+    except TelegramError:
+        pass
+
+
+async def tagall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await tag_members(update, context, "all")
+
+async def utag_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await tag_members(update, context, "users")
+
+async def atag_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await tag_members(update, context, "admins")
+
+async def tagdelay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_group_admin(update, context): return
+    if not context.args or not context.args[0].isdigit():
+        await bot_reply(update.effective_message, quoted("Usage: /tagdelay 3 (seconds, 3–30)."), parse_mode=ParseMode.HTML); return
+    delay = max(3, min(30, int(context.args[0])))
+    group_config(update.effective_chat.id)["tag_delay"] = delay; save_data()
+    await bot_reply(update.effective_message, quoted(f"Tag delay set to <b>{delay} seconds</b>."), parse_mode=ParseMode.HTML)
+
+async def cancel_tags_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_group_admin(update, context): return
+    context.application.bot_data[f"tag_cancel:{update.effective_chat.id}"] = True
+    await bot_reply(update.effective_message, quoted("The active tagging process will stop after the current message."), parse_mode=ParseMode.HTML)
+
+
 # -------------------- GROUP TRACKING + PROTECTION --------------------
 async def track_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
@@ -882,9 +1103,16 @@ async def track_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def track_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
-    if chat and chat.type == "channel" and chat.id not in data.setdefault("channels", []):
+    if not chat:
+        return
+    if chat.type == "channel" and chat.id not in data.setdefault("channels", []):
         data["channels"].append(chat.id)
         save_data()
+    elif chat.type in ("group", "supergroup"):
+        if chat.id not in data["groups"]:
+            data["groups"].append(chat.id)
+            save_data()
+        group_config(chat.id)
 
 
 def bio_has_link_or_mention(about: str) -> bool:
@@ -902,7 +1130,6 @@ def message_has_link_or_button(msg) -> bool:
     value = msg.text or msg.caption or ""
     pattern = re.compile(
         r"(?:https?://|www\.)\S+|(?:t\.me|telegram\.me)/\S+|"
-        r"(?<![\w@])@[A-Za-z0-9_]{5,}|"
         r"\b(?:bit\.ly|tinyurl\.com|cutt\.ly|rb\.gy)/\S+|"
         r"\b[A-Za-z0-9-]+\.(?:com|net|org|in|io|me|xyz|gg|co|app|site|info|dev)\b",
         flags=re.I,
@@ -1053,6 +1280,8 @@ async def handle_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     await track_group(update, context)
     cfg = group_config(chat.id)
+    for member in (msg.new_chat_members or []):
+        await mongo_member_upsert(chat.id, member, "member")
     if not data["protection"] or not cfg["antibio_link"]:
         return
     for member in (msg.new_chat_members or []):
@@ -1067,6 +1296,24 @@ async def handle_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE)
         bio = await get_user_bio(member, context)
         if bio is True:
             log.info("Bio link detected for newly joined member %s", member.id)
+
+
+async def track_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    member_update = update.chat_member
+    if not member_update:
+        return
+    chat = member_update.chat
+    if chat.type not in ("group", "supergroup"):
+        return
+    if chat.id not in data["groups"]:
+        data["groups"].append(chat.id); save_data()
+    new = member_update.new_chat_member
+    status = new.status
+    if status in ("member", "administrator", "creator") or (status == "restricted" and getattr(new, "is_member", False)):
+        stored_status = "member" if status == "restricted" else status
+        await mongo_member_upsert(chat.id, member_update.new_chat_member.user, stored_status)
+    elif status in ("left", "kicked"):
+        await mongo_member_upsert(chat.id, member_update.new_chat_member.user, "left")
 
 
 async def moderate_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1110,6 +1357,19 @@ async def moderate_group_message(update: Update, context: ContextTypes.DEFAULT_T
 
 # -------------------- STARTUP / SHUTDOWN --------------------
 async def post_init(app: Application):
+    if MONGODB_URI and not MONGODB_URI.startswith("PASTE_"):
+        try:
+            mongo_client = AsyncIOMotorClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
+            await mongo_client.admin.command("ping")
+            app.bot_data["mongo_client"] = mongo_client
+            global MONGO_MEMBERS
+            MONGO_MEMBERS = mongo_client[MONGODB_DATABASE]["group_members"]
+            log.info("MongoDB connected for group member storage.")
+        except Exception:
+            log.exception("MongoDB connection failed; local JSON fallback remains active.")
+    else:
+        log.warning("Set MONGODB_URI to enable persistent MongoDB member storage.")
+
     if API_ID and API_HASH and STRING_SESSION and not API_HASH.startswith("PASTE_") and not STRING_SESSION.startswith("PASTE_"):
         try:
             client = TelegramClient(StringSession(STRING_SESSION), API_ID, API_HASH)
@@ -1145,6 +1405,9 @@ async def post_shutdown(app: Application):
     client = app.bot_data.get("mtproto")
     if client:
         await client.disconnect()
+    mongo_client = app.bot_data.get("mongo_client")
+    if mongo_client:
+        mongo_client.close()
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -1186,8 +1449,17 @@ def main():
     app.add_handler(CommandHandler("unmute", unmute))
     app.add_handler(CommandHandler("config", config_cmd))
     app.add_handler(CommandHandler("broadcastoptin", broadcast_optin))
+    app.add_handler(CommandHandler("tagall", tagall_cmd))
+    app.add_handler(CommandHandler("utag", utag_cmd))
+    app.add_handler(MessageHandler(filters.Regex(re.compile(r"^/Utag(?:@\w+)?(?:\s|$)", re.I)), utag_cmd))
+    app.add_handler(CommandHandler("atag", atag_cmd))
+    app.add_handler(CommandHandler("tagdelay", tagdelay_cmd))
+    app.add_handler(CommandHandler("canceltags", cancel_tags_cmd))
 
     app.add_handler(CallbackQueryHandler(check_join, pattern=r"^check_join$"))
+    app.add_handler(CallbackQueryHandler(join_request_verify_callback, pattern=r"^jr:"))
+    app.add_handler(ChatJoinRequestHandler(join_request_handler))
+    app.add_handler(ChatMemberHandler(track_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^panel:"))
     app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^broadcast:"))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_members))
