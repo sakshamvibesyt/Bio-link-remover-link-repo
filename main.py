@@ -22,7 +22,7 @@ from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
-    ContextTypes, filters,
+    ChatMemberHandler, ContextTypes, filters,
 )
 from telethon import TelegramClient
 from telethon.sessions import StringSession
@@ -31,12 +31,12 @@ from telethon.errors import FloodWaitError
 
 # ==================== BOT CONFIG ====================
 # Keep these variable names. Paste NEW credentials in the placeholders.
-BOT_TOKEN = "9261746924:AAGvL_EV0pZFaiYvIuPA7NzbUEG8uwekeUM"
+BOT_TOKEN = "PASTE_NEW_BOTFATHER_TOKEN_HERE"
 OWNER_ID = 9282845729
 BOT_USERNAME = "@BioGuard_Robot"  # existing configured username
 API_ID = 33360675
-API_HASH = "adbbd2f9d5c3f08a1a0e2f41361f38db"
-STRING_SESSION = "1BVtsOGcBu5noTRoeqvwuOMPMofq5o-vMjy7vku936TMvftZ3QS6ncek0hLVAZ9fkcY_n0wNyFxmyWSfvCHuYRKEXvaGEF6j2L5rEXPIwWBPsw7vM9plO1jjH7KUsPsSD_hc4OUjTC3F1pTHSKVGA_m-mKFsDTlE3NaN5706AZvVUIOYtKW9WLVZhQiXG2fw5ieYJeMF_IRvDpHnkrMX0gUN0rZK9AjirHAL_cULiwAi3soyvYlxgFt-FMcqvS4-7GWi6cH0xr_OWML7o0nkG9gIX4QV5F39iEYhSmiEpBx5LIkw51K06slko5nzcm_XNhVLxz3zOMygaQkilcJLOgnj7sAAChUs="
+API_HASH = "PASTE_NEW_API_HASH_HERE"
+STRING_SESSION = "PASTE_NEW_TELETHON_STRING_SESSION_HERE"
 OWNER_URL = "https://t.me/drama_404x"
 UPDATES_URL = "https://t.me/Dramaxabout"
 SUPPORT_URL = "https://t.me/+XinwhTorHMQ5MjJh"
@@ -62,6 +62,7 @@ DEFAULTS = {
     "welcome_video_disabled": False,
     "force_join": [],
     "groups": [],
+    "channels": [],
     "users": [],
     "whitelist": [],
     "flagged_users": [],
@@ -157,7 +158,7 @@ def force_join_keyboard():
     for item in data["force_join"]:
         if item.get("invite_url"):
             rows.append([InlineKeyboardButton(item.get("title", "Join Channel"), url=item["invite_url"])])
-    rows.append([InlineKeyboardButton("🔄 I've Joined — Check Again", callback_data="check_join")])
+    rows.append([InlineKeyboardButton("✅ VERIFY MEMBERSHIP", callback_data="check_join")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -178,14 +179,18 @@ async def joined_all(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
 async def send_welcome(chat_id: int, user, context: ContextTypes.DEFAULT_TYPE):
     safe_name = html.escape(user.first_name or "there")
     caption = (
-        "🛡️ <b>WELCOME TO BIO GUARD</b>\n"
-        "<i>━━━━━━━━━━━━━━━━━━</i>\n\n"
-        f"Hey <b>{safe_name}</b>! ✨\n\n"
-        "Your group's smart protection assistant is ready.\n"
-        "• Profile bio-link checks (when account lookup is available)\n"
-        "• Link and promotion protection\n"
-        "• Group-specific admin controls\n\n"
-        "<b>Stay clean. Stay protected.</b> 💜"
+        "🦄 <b>WELCOME TO BIO GUARD</b>\n"
+        "<i>━━━━━━━━━━━━━━━━━━━━</i>\n\n"
+        f"Hey <b>{safe_name}</b>! ✨\n"
+        "<blockquote>" 
+        "Your smart group-protection companion is now ready.\n\n"
+        "🔗 <b>Anti-Link Shield</b> — filters unwanted links\n"
+        "🧬 <b>Bio-Link Guard</b> — checks profile links when lookup is available\n"
+        "⚙️ <b>Group Controls</b> — each group's admins manage their own settings\n"
+        "🛡️ <b>Smart Moderation</b> — warnings and configurable actions"
+        "</blockquote>\n"
+        "<b>Clean groups. Safer communities. 💜</b>\n"
+        "<i>Tap Help to explore your commands.</i>"
     )
     sticker = data.get("welcome_sticker", "")
     video = data.get("welcome_video", "")
@@ -218,54 +223,65 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_data()
     if chat.type == "private":
         try:
-            await context.bot.set_message_reaction(chat.id, msg.message_id, reaction=[ReactionTypeEmoji("🔥")])
+            await context.bot.set_message_reaction(chat.id, msg.message_id, reaction=[ReactionTypeEmoji("🦄")], is_big=True)
         except Exception:
             pass
-        loading = await msg.reply_text("🛡️ Checking access…")
-        await asyncio.sleep(0.35)
+        loading = await msg.reply_text("🦄 <b>BIO GUARD</b>\n<blockquote>Checking your access <code>▰▱▱▱</code></blockquote>", parse_mode=ParseMode.HTML)
+        await asyncio.sleep(0.25)
         if not await joined_all(user.id, context):
             await loading.edit_text(
-                "🛡️ <b>BIO GUARD ACCESS</b>\n\nJoin all required channels, then tap the check button.",
+                "🦄 <b>ONE QUICK STEP!</b>\n<blockquote>To use BIO GUARD, join <b>every</b> channel below.\n\nIf you leave any required channel later, access will be paused until you rejoin.\n\nAfter joining, tap <b>VERIFY MEMBERSHIP</b>.</blockquote>",
                 parse_mode=ParseMode.HTML, reply_markup=force_join_keyboard(),
             )
             return
         try:
-            await loading.edit_text("✨ Access verified. Loading BIO GUARD…")
-            await asyncio.sleep(0.35)
+            for frame in ("▰▰▱▱", "▰▰▰▱", "▰▰▰▰"):
+                await loading.edit_text(f"🦄 <b>BIO GUARD</b>\n<blockquote>Membership verified\nLoading your welcome screen <code>{frame}</code></blockquote>", parse_mode=ParseMode.HTML)
+                await asyncio.sleep(0.18)
             await loading.delete()
         except TelegramError:
             pass
         await send_welcome(chat.id, user, context)
     else:
-        await msg.reply_text("🛡️ <b>BIO GUARD is active.</b>\nUse /help to see commands.", parse_mode=ParseMode.HTML)
+        await msg.reply_text("🦄 <b>BIO GUARD IS ACTIVE</b>\n<blockquote>Protection is standing by in this group.\nUse /help to view group-admin commands.</blockquote>", parse_mode=ParseMode.HTML)
 
 
 async def check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if await joined_all(query.from_user.id, context):
-        await query.answer()
+        await query.answer("Membership verified!", show_alert=False)
         try:
-            await query.edit_message_text("✅ Access verified! Opening BIO GUARD…")
+            await query.edit_message_text("🦄 <b>ACCESS VERIFIED</b>\n<blockquote>All required channels confirmed. Opening your welcome screen…</blockquote>", parse_mode=ParseMode.HTML)
         except TelegramError:
             pass
         await send_welcome(query.message.chat.id, query.from_user, context)
     else:
-        await query.answer("Please join every required channel first.", show_alert=True)
+        await query.answer("You must join every required channel. If you left one, rejoin and verify again.", show_alert=True)
 
 
 HELP_TEXT = (
-    "🛡️ <b>BIO GUARD HELP</b>\n\n"
-    "<b>Everyone</b>\n/subscribe — opt in to private broadcasts\n/unsubscribe — opt out of private broadcasts\n\n"
-    "<b>Owner</b>\n/panel — full dashboard\n/setwelcomevideo URL|off\n"
-    "/setsticker — reply to a sticker\n/addfsub CHAT_ID INVITE_URL\n"
-    "/removefsub CHAT_ID\n/fsublist\n/whitelist USER_ID\n"
-    "/broadcast — start broadcast wizard\n\n"
-    "<b>Group admins</b>\n/antilink on|off\n/antibiolink on|off\n"
-    "/setwarn NUMBER\n/setaction mute|kick|ban\n/setmuteduration 30m\n/setwarndel 45\n"
-    "/approve [reply/user_id/@username]\n/unapprove [reply/user_id/@username]\n"
-    "/approvelist\n/unwarn [reply/user_id/@username]\n"
-    "/unmute [reply/user_id/@username]\n/config\n/broadcastoptin on|off\n\n"
-    "Bot ko admin banayein aur Delete Messages + Restrict Members permissions dein."
+    "🦄 <b>BIO GUARD — COMMAND GUIDE</b>\n"
+    "<i>━━━━━━━━━━━━━━━━━━━━</i>\n\n"
+    "<b>👤 EVERYONE</b>\n"
+    "<code>/start</code> — open the bot\n"
+    "<code>/help</code> — show this guide\n"
+    "<code>/subscribe</code> — opt in to private updates\n"
+    "<code>/unsubscribe</code> — opt out of private updates\n\n"
+    "<b>🛡️ GROUP ADMINS</b> <i>(in your own group)</i>\n"
+    "<code>/antilink on|off</code> — control message links\n"
+    "<code>/antibiolink on|off</code> — control bio-link checks\n"
+    "<code>/setwarn NUMBER</code> — set warning limit\n"
+    "<code>/setaction mute|kick|ban</code> — choose action\n"
+    "<code>/setmuteduration 30m</code> — set mute time\n"
+    "<code>/setwarndel 45</code> — warning auto-delete seconds\n"
+    "<code>/approve</code> — approve a user (reply to them)\n"
+    "<code>/unapprove</code> — remove approval\n"
+    "<code>/approvelist</code> — list approved users\n"
+    "<code>/unwarn</code> — clear a user's warnings\n"
+    "<code>/unmute</code> — unmute a user\n"
+    "<code>/config</code> — view this group's settings\n\n"
+    "<blockquote>Admin commands work separately in each group and are checked against that group's admins. The bot owner can manage every group.</blockquote>\n"
+    "<i>For moderation, make the bot an admin with Delete Messages and Restrict Members permissions.</i>"
 )
 
 
@@ -607,7 +623,7 @@ async def antibio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Usage: /antibiolink on|off"); return
     cfg = group_config(update.effective_chat.id)
     cfg["antibio_link"] = context.args[0].lower() == "on"; save_data()
-    await update.effective_message.reply_text("🧬 Bio-link protection " + ("enabled." if cfg["antibio_link"] else "disabled."))
+    await update.effective_message.reply_text("🛡️ <b>BIO-LINK SETTING</b>\n<blockquote>🧬 Bio-link protection " + ("enabled." if cfg["antibio_link"] else "disabled.") + "</blockquote>")
 
 
 async def setwarn(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -745,14 +761,14 @@ async def config_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_group_admin(update, context): return
     cfg = group_config(update.effective_chat.id)
     await update.effective_message.reply_text(
-        "⚙️ <b>GROUP CONFIG</b>\n"
+        "🛡️ <b>THIS GROUP'S CONFIG</b>\n<blockquote>"
         f"Antilink: <b>{'ON' if cfg['antilink'] else 'OFF'}</b>\n"
         f"Bio-link protection: <b>{'ON' if cfg['antibio_link'] else 'OFF'}</b>\n"
         f"Warning limit: <b>{cfg['warn_limit']}</b>\n"
         f"Action: <b>{cfg['action']}</b>\n"
         f"Mute duration: <b>{cfg['mute_duration']}s</b>\n"
         f"Warning auto-delete: <b>{cfg['warning_delete_seconds']}s</b>\n"
-        f"Broadcast opt-in: <b>{'ON' if cfg['broadcast_optin'] else 'OFF'}</b>",
+        f"Broadcast opt-in: <b>{'ON' if cfg['broadcast_optin'] else 'OFF'}</b></blockquote>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -835,11 +851,14 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await q.edit_message_text("Broadcast draft expired. Start /broadcast again."); return
     button = context.user_data.get("broadcast_button")
     markup = InlineKeyboardMarkup([[InlineKeyboardButton(button["text"], url=button["url"])]] ) if button else None
-    targets = set(data["broadcast_users"])
+    # Owner broadcasts reach every known private user, group and tracked channel.
+    # Telegram still requires users to have started the bot and the bot to be
+    # an administrator in channels where it is expected to publish.
+    targets = set(data["users"]) | set(data["broadcast_users"]) | set(data["groups"]) | set(data.get("channels", []))
+    # Keep group configuration lookup in the broadcast path while no longer
+    # requiring opt-in: every registered group is included as requested.
     for gid in data["groups"]:
         cfg = group_config(gid)
-        if cfg.get("broadcast_optin"):
-            targets.add(gid)
     sent = failed = 0
     for target in list(targets):
         try:
@@ -859,6 +878,13 @@ async def track_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if chat.id not in data["groups"]:
             data["groups"].append(chat.id); save_data()
         group_config(chat.id)
+
+
+async def track_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if chat and chat.type == "channel" and chat.id not in data.setdefault("channels", []):
+        data["channels"].append(chat.id)
+        save_data()
 
 
 def bio_has_link_or_mention(about: str) -> bool:
@@ -940,13 +966,14 @@ async def delete_later(context: ContextTypes.DEFAULT_TYPE):
 
 async def send_temporary_reply(msg, context, text, seconds):
     try:
+        styled_text = "🛡️ <b>BIO GUARD NOTICE</b>\n<blockquote>" + text + "</blockquote>"
         try:
             reply = await context.bot.send_message(
-                chat_id=msg.chat_id, text=text, parse_mode=ParseMode.HTML,
+                chat_id=msg.chat_id, text=styled_text, parse_mode=ParseMode.HTML,
                 reply_to_message_id=msg.message_id, allow_sending_without_reply=True,
             )
         except TelegramError:
-            reply = await context.bot.send_message(chat_id=msg.chat_id, text=text, parse_mode=ParseMode.HTML)
+            reply = await context.bot.send_message(chat_id=msg.chat_id, text=styled_text, parse_mode=ParseMode.HTML)
         if context.job_queue:
             context.job_queue.run_once(delete_later, seconds, data={"chat_id": reply.chat_id, "message_id": reply.message_id})
     except TelegramError as exc:
@@ -1126,7 +1153,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     if not BOT_TOKEN or BOT_TOKEN.startswith("PASTE_"):
-        raise RuntimeError("Paste a NEW BotFather token in BOT_TOKEN at the top of main.py.")
+        raise RuntimeError("Set a NEW BotFather token in BOT_TOKEN at the top of main.py.")
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
 
     # Private / common commands
@@ -1164,6 +1191,8 @@ def main():
     app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^panel:"))
     app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^broadcast:"))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_members))
+    app.add_handler(MessageHandler(filters.ChatType.CHANNEL, track_channel))
+    app.add_handler(ChatMemberHandler(track_channel, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, panel_input))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, moderate_group_message))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, track_group))

@@ -19,14 +19,18 @@ Add the bot as an administrator in each protected group and grant:
 - Restrict members (for mute/unmute)
 - Ban users (if the group uses kick/ban actions)
 
-For force-join channels, add the bot as an administrator in every required channel. Then use `/addfsub CHAT_ID INVITE_URL`.
+For force-join channels, add the bot as an administrator in every required channel. Then use `/addfsub CHAT_ID INVITE_URL`. Membership is checked on `/start` and again whenever the user taps **VERIFY MEMBERSHIP**. If a user leaves any required channel, the next `/start` check blocks access until they rejoin. Keep the bot as an administrator so membership checks can be performed reliably.
 
 ## Commands
 
 - `/start`, `/help`, `/panel`
 - Owner: `/setwelcomevideo`, `/setsticker`, `/addfsub`, `/removefsub`, `/fsublist`, `/protection`, `/whitelist`, `/broadcast`
 - Group admins: `/antilink`, `/antibiolink`, `/setwarn`, `/setaction`, `/setmuteduration`, `/setwarndel`, `/approve`, `/unapprove`, `/approvelist`, `/unwarn`, `/unmute`, `/config`, `/broadcastoptin`
-- Broadcast recipients must opt in with `/subscribe` in private chat or a group admin must enable `/broadcastoptin on` in that group.
+- Owner `/broadcast` targets every known private user, tracked group, and tracked channel. Users must have started the bot; the bot must be present in groups and be an administrator in channels to publish there. Telegram blocks delivery to users who blocked the bot, and inaccessible chats are reported as failed. `/subscribe` and `/broadcastoptin` remain available for compatibility but are not required for owner broadcasts.
+
+## Broadcast coverage
+
+The bot records private users after they start it, groups after it sees group activity, and channels when it receives a channel post or a bot-membership update. Telegram does not let a bot discover every group/channel it has ever been added to, so a channel must be connected to the bot and generate an update before it can be included in the broadcast target list.
 
 ## Bio lookup limitation
 
