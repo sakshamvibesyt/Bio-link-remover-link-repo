@@ -41,24 +41,18 @@ The Telegram Bot API does not provide member profile bios. BIO GUARD uses the co
 The credentials in the previous source were exposed. This package intentionally keeps the same configuration variable names but leaves compromised secrets as placeholders. Revoke the old bot token in BotFather and create a fresh token; generate a fresh Telethon session before enabling bio checks. Do not reuse the old token or session.
 
 
-## Join-request DM verification
+## Join-request CAPTCHA verification (new)
 
-The bot handles group and channel join requests with a DM arithmetic check. It approves only after the requester answers correctly. The bot must be an administrator with **Invite Users / Manage Join Requests** permission. Telegram prevents bots from starting unsolicited private chats, so the requester must have opened the bot before; otherwise the request remains pending and the bot logs the DM failure. Verification records expire after the configured time.
+- Add BIO GUARD as an administrator in the target group and enable **Invite Users / Manage Join Requests**.
+- Enable join requests on the group's invite link. When a user requests to join, the bot stores the pending request and sends a private welcome/verification flow.
+- The user taps **I AM NOT A ROBOT**, solves the maths CAPTCHA, and the bot approves the original join request.
+- The user must have opened the bot in private at least once. If Telegram blocks the first DM, the bot posts a private-start link in the group; the user must open it and run `/start`.
+- Existing configured welcome sticker/video are reused before the verification button.
 
-## MongoDB member tracking
+### Force Join behavior
 
-Set `MONGODB_URI` and `MONGODB_DATABASE` in `main.py` to enable MongoDB storage. Member records are keyed by group ID and user ID and updated on join/leave/admin-status updates. Only members observed after the bot is added can be tracked; Telegram Bot API does not provide a complete historical member-list export. A local JSON fallback is retained if MongoDB is not configured or temporarily unavailable.
+- Public force-join targets are checked through `getChatMember`; already-joined targets are hidden from the user's list.
+- For private force-join targets, the user opens the invite link and taps **I SENT REQUEST**. Telegram does not expose a dependable pending-request membership state through `getChatMember`, so this confirmation is user-reported and the bot does not wait for the private target's approval. The original protected-group request can then proceed to CAPTCHA verification.
+- The bot must be an administrator in force-join targets for reliable public membership checks.
 
-## Tag commands
-
-- `/tagall your message` — tag all saved members.
-- `/Utag your message` (also `/utag`) — tag regular members only.
-- `/atag your message` — tag administrators only.
-- `/tagdelay 3` — set per-message delay in seconds (3–30).
-- `/canceltags` — stop the active tag run.
-
-Each tag is sent as a separate quoted message containing one user mention. Tag commands are restricted to group admins and use the group's saved member records. The bot must receive membership updates; enable the `chat_member` update type through polling (the included application requests all update types).
-
-## Anti-link behavior
-
-Message anti-link detection removes actual URL entities, domains, Telegram invite links and URL buttons. Plain `@username` mentions and Telegram user mentions are allowed.
+The existing config variable names and values are retained. New runtime state is added to `bioguard_data.json` without deleting old keys.
