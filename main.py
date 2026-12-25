@@ -11,6 +11,7 @@ import json
 import logging
 import random
 import re
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -30,21 +31,29 @@ from telethon.sessions import StringSession
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.errors import FloodWaitError
 
+try:
+    from pymongo import MongoClient, ASCENDING
+except ImportError:
+    MongoClient, ASCENDING = None, 1
+
+# Optional MongoDB-backed TagAll configuration; original settings remain untouched.
+MONGODB_URI = os.getenv("MONGODB_URI", "")
+TAG_DEFAULT_DELAY = 2
+TAG_MAX_DELAY = 30
+TAG_TASKS = {}
+TAG_CANCELLED = set()
+
 # ==================== BOT CONFIG ====================
 # Keep these variable names. Paste NEW credentials in the placeholders.
-BOT_TOKEN = "9261746924:AAHIr32TSch3hPEQYx1VlrACLJHn5J5Ddzs"
+BOT_TOKEN = "PASTE_NEW_BOTFATHER_TOKEN_HERE"
 OWNER_ID = 9282845729
 BOT_USERNAME = "@BioGuard_Robot"  # existing configured username
 API_ID = 33360675
-API_HASH = "adbbd2f9d5c3f08a1a0e2f41361f38db"
+API_HASH = "PASTE_NEW_API_HASH_HERE"
 STRING_SESSION = "PASTE_NEW_TELETHON_STRING_SESSION_HERE"
 OWNER_URL = "https://t.me/drama_404x"
 UPDATES_URL = "https://t.me/Dramaxabout"
 SUPPORT_URL = "https://t.me/+XinwhTorHMQ5MjJh"
-MONGODB_URI = "mongodb+srv://BIOLINKREMOVER:BIOLINKREMOVER@cluster0.dctouyj.mongodb.net/"  # MongoDB Atlas connection string
-MONGODB_DATABASE = "bioguard"
-DEFAULT_TAG_DELAY = 3
-JOIN_REQUEST_VERIFY_MINUTES = 30
 WELCOME_VIDEO_URL = "https://www.image2url.com/r2/default/videos/1797741596991-3d8b80b7-d822-48ed-9aab-d26fe1101ce3.mp4"
 # ==================================================
 
@@ -80,6 +89,7 @@ DEFAULTS = {
     "join_requests": {},
     "join_captchas": {},
     "force_join_request_confirmations": {},
+    "join_request_settings": {},
 }
 
 
@@ -136,6 +146,9 @@ def group_config(chat_id: int) -> dict:
         "approved_users": [],
         "warnings": {},
         "broadcast_optin": False,
+        "captcha_enabled": True,
+        "auto_approve": False,
+        "tag_delay": TAG_DEFAULT_DELAY,
     }
     changed = False
     for name, value in defaults.items():
@@ -251,6 +264,7 @@ async def send_captcha_prompt(chat_id: int, user_id: int, group_id: int, context
 
 
 async def send_join_verification(chat_id: int, user, group_id: int, context: ContextTypes.DEFAULT_TYPE):
+    cfg = group_config(group_id)
     # Reuse the existing welcome sticker/video configuration and preserve its settings.
     sticker = data.get("welcome_sticker", "")
     if sticker:
@@ -268,6 +282,11 @@ async def send_join_verification(chat_id: int, user, group_id: int, context: Con
             )
         except TelegramError:
             log.exception("Join-request welcome video failed")
+    if not cfg.get("captcha_enabled", True):
+        await context.bot.send_message(chat_id=chat_id,
+            text="📨 <b>REQUEST RECEIVED</b>\n<blockquote>CAPTCHA is disabled for this group. Your join request is waiting for an administrator to review it.</blockquote>",
+            parse_mode=ParseMode.HTML)
+        return
     missing = await missing_force_join(user.id, context)
     if missing:
         await context.bot.send_message(
@@ -312,16 +331,32 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
         log.info("Private force-join request received from %s for %s", user.id, chat.id)
         return
     key = f"{chat.id}:{user.id}"
+    cfg = group_config(chat.id)
+    if chat.type == "channel" and data.setdefault("join_request_settings", {}).get(str(chat.id), {}).get("auto_approve", False):
+        try:
+            await context.bot.approve_chat_join_request(chat_id=chat.id, user_id=user.id)
+        except TelegramError:
+            log.exception("Channel auto-approval failed")
+        return
+    if cfg.get("auto_approve", False) and not cfg.get("captcha_enabled", True):
+        try:
+            await context.bot.approve_chat_join_request(chat_id=chat.id, user_id=user.id)
+        except TelegramError:
+            log.exception("Group auto-approval failed")
+        return
     data.setdefault("join_requests", {})[key] = {
         "chat_id": int(chat.id), "user_id": int(user.id),
         "first_name": user.first_name or "User", "username": user.username or "",
         "date": int(datetime.now(timezone.utc).timestamp()), "approved": False,
+        "dm_chat_id": int(request.user_chat_id or user.id),
+        "invite_link": request.invite_link.invite_link if request.invite_link else "",
+        "chat_title": chat.title or "the group",
     }
     save_data()
     bot_name = BOT_USERNAME.lstrip("@")
     start_url = f"https://t.me/{bot_name}?start=verify"
     try:
-        await send_join_verification(user.id, user, chat.id, context)
+        await send_join_verification(int(request.user_chat_id or user.id), user, chat.id, context)
         log.info("Join verification DM sent to %s for %s", user.id, chat.id)
     except TelegramError as exc:
         log.info("Could not DM join requester %s: %s", user.id, exc)
@@ -546,7 +581,18 @@ async def captcha_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data.get("join_captchas", {}).pop(str(query.from_user.id), None)
         save_data()
         await query.answer("Verified! Join request approved.")
-        await query.edit_message_text("✅ <b>VERIFICATION SUCCESSFUL</b>\n<blockquote>Your join request has been approved. Welcome to the group!</blockquote>", parse_mode=ParseMode.HTML)
+        invite_url = pending.get("invite_link", "")
+        if not invite_url:
+            try:
+                target_chat = await context.bot.get_chat(group_id)
+                invite_url = f"https://t.me/{target_chat.username}" if target_chat.username else ""
+            except TelegramError:
+                invite_url = ""
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("🚀 JOIN GROUP", url=invite_url)]]) if invite_url else None
+        await query.edit_message_text(
+            "🎉 <b>VERIFICATION SUCCESSFUL!</b>\n<blockquote>Your verification is complete. Your join request has been approved. Welcome aboard! 💜</blockquote>",
+            parse_mode=ParseMode.HTML, reply_markup=markup,
+        )
     except TelegramError as exc:
         log.exception("Could not approve verified join request")
         await query.answer("Verification passed, but approval failed. Contact a group admin.", show_alert=True)
@@ -572,7 +618,14 @@ HELP_TEXT = (
     "<code>/approvelist</code> — list approved users\n"
     "<code>/unwarn</code> — clear a user's warnings\n"
     "<code>/unmute</code> — unmute a user\n"
-    "<code>/config</code> — view this group's settings\n\n"
+    "<code>/config</code> — view this group's settings\n"
+    "<code>/autocaptcha on|off</code> — toggle join CAPTCHA\n"
+    "<code>/autoapprove on|off</code> — auto-approve when CAPTCHA is off\n"
+    "<code>/tagall MESSAGE</code> — tag saved active members\n"
+    "<code>/utag MESSAGE</code> — tag non-admin members\n"
+    "<code>/atag MESSAGE</code> — tag admins only\n"
+    "<code>/tagdelay 2</code> — set delay (1–30 seconds)\n"
+    "<code>/canceltags</code> — cancel active tagging\n\n"
     "<blockquote>Admin commands work separately in each group and are checked against that group's admins. The bot owner can manage every group.</blockquote>\n"
     "<i>For moderation, make the bot an admin with Delete Messages and Restrict Members permissions.</i>"
 )
@@ -1180,6 +1233,25 @@ async def track_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_data()
 
 
+async def register_chat_on_bot_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    member = update.my_chat_member
+    if not chat or not member:
+        return
+    new_status = member.new_chat_member.status
+    if new_status not in ("member", "administrator"):
+        return
+    if chat.type in ("group", "supergroup"):
+        if chat.id not in data.setdefault("groups", []):
+            data["groups"].append(chat.id)
+        group_config(chat.id)
+        save_data()
+    elif chat.type == "channel":
+        if chat.id not in data.setdefault("channels", []):
+            data["channels"].append(chat.id)
+            save_data()
+
+
 def bio_has_link_or_mention(about: str) -> bool:
     if not about:
         return False
@@ -1401,6 +1473,138 @@ async def moderate_group_message(update: Update, context: ContextTypes.DEFAULT_T
         await issue_warning(msg, user, cfg, context)
 
 
+
+# ==================== ADVANCED TAGALL + JOIN APPROVAL ====================
+_MONGO_CLIENT = None
+
+def _mongo_collection():
+    global _MONGO_CLIENT
+    if MongoClient is None or not MONGODB_URI:
+        return None
+    if _MONGO_CLIENT is None:
+        _MONGO_CLIENT = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=4000)
+    client = _MONGO_CLIENT
+    db = client.get_default_database() or client["bio_guard"]
+    col = db["group_members"]
+    col.create_index([("group_id", ASCENDING), ("user_id", ASCENDING)], unique=True)
+    return col
+
+def _upsert_member_sync(doc):
+    col = _mongo_collection()
+    if col is None: return False
+    col.update_one({"group_id": doc["group_id"], "user_id": doc["user_id"]}, {"$set": doc}, upsert=True)
+    return True
+
+def _active_members_sync(group_id):
+    col = _mongo_collection()
+    return list(col.find({"group_id": int(group_id), "status": "active"})) if col is not None else []
+
+async def track_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cm = update.chat_member
+    if not cm or cm.chat.type not in ("group", "supergroup"): return
+    m = cm.new_chat_member; u = m.user
+    status = m.status; active = status not in ("left", "kicked")
+    doc = {"group_id": int(cm.chat.id), "user_id": int(u.id), "username": u.username or "",
+           "first_name": u.first_name or "", "last_name": u.last_name or "",
+           "role": "admin" if status in ("administrator", "creator") else "member",
+           "status": "active" if active else "inactive", "updated_at": datetime.now(timezone.utc).isoformat()}
+    try: await asyncio.to_thread(_upsert_member_sync, doc)
+    except Exception: log.exception("MongoDB member tracking failed")
+
+async def _admin(chat_id, user_id, context):
+    try: return (await context.bot.get_chat_member(chat_id, user_id)).status in ("administrator", "creator")
+    except TelegramError: return False
+
+async def _tag_command(update, context, mode="all"):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not chat or chat.type not in ("group", "supergroup"):
+        await msg.reply_text("This command works in groups only."); return
+    if not await _admin(chat.id, user.id, context):
+        await msg.reply_text("Only this group's admins can use TagAll."); return
+    if not context.args:
+        await msg.reply_text("Usage: /tagall your message"); return
+    if not MONGODB_URI or MongoClient is None:
+        await msg.reply_text("TagAll database is not configured. Set MONGODB_URI and install requirements."); return
+    gid=int(chat.id)
+    if gid in TAG_TASKS and not TAG_TASKS[gid].done():
+        await msg.reply_text("A tagging task is already running in this group."); return
+    TAG_CANCELLED.discard(gid); supplied=html.escape(" ".join(context.args))
+    delay=int(group_config(gid).get("tag_delay", TAG_DEFAULT_DELAY))
+    async def runner():
+        sent=0
+        try:
+            members=await asyncio.to_thread(_active_members_sync,gid)
+            if mode=="users": members=[m for m in members if m.get("role")!="admin"]
+            elif mode=="admins": members=[m for m in members if m.get("role")=="admin"]
+            seen=set()
+            for item in members:
+                if gid in TAG_CANCELLED: break
+                uid=int(item["user_id"])
+                if uid in seen: continue
+                seen.add(uid); name=html.escape(item.get("first_name") or item.get("username") or "Member")
+                mention=f'<a href="tg://user?id={uid}">{name}</a>'
+                try:
+                    await context.bot.send_message(chat_id=gid,text=f"<blockquote>{supplied}</blockquote>\n{mention}",parse_mode=ParseMode.HTML); sent+=1
+                except Exception as exc:
+                    retry=getattr(exc,"retry_after",None)
+                    if retry:
+                        await asyncio.sleep(min(int(retry)+1,60))
+                        if gid in TAG_CANCELLED: break
+                        try:
+                            await context.bot.send_message(chat_id=gid,text=f"<blockquote>{supplied}</blockquote>\n{mention}",parse_mode=ParseMode.HTML); sent+=1
+                        except TelegramError: log.warning("Tag failed for %s",uid)
+                    else: log.warning("Tag failed for %s: %s",uid,exc)
+                await asyncio.sleep(delay)
+            await context.bot.send_message(chat_id=gid,text=f"Tagging {'cancelled' if gid in TAG_CANCELLED else 'completed'}. Sent {sent} mentions.")
+        except Exception:
+            log.exception("TagAll task failed")
+            await context.bot.send_message(chat_id=gid,text="Tagging stopped because of a database or Telegram error.")
+        finally:
+            TAG_CANCELLED.discard(gid); TAG_TASKS.pop(gid,None)
+    TAG_TASKS[gid]=asyncio.create_task(runner())
+    await msg.reply_text("Tagging started. Use /canceltags to stop it.")
+
+async def tagall_cmd(u,c): await _tag_command(u,c,"all")
+async def utag_cmd(u,c): await _tag_command(u,c,"users")
+async def atag_cmd(u,c): await _tag_command(u,c,"admins")
+
+async def tagdelay_cmd(update, context):
+    chat,user,msg=update.effective_chat,update.effective_user,update.effective_message
+    if not chat or chat.type not in ("group","supergroup"): return
+    if not await _admin(chat.id,user.id,context): await msg.reply_text("Only group admins can change the tag delay."); return
+    if len(context.args)!=1 or not context.args[0].isdigit() or not 1<=int(context.args[0])<=TAG_MAX_DELAY:
+        await msg.reply_text("Usage: /tagdelay 2 (1–30 seconds)"); return
+    group_config(chat.id)["tag_delay"]=int(context.args[0]); save_data(); await msg.reply_text("Tag delay updated for this group.")
+
+async def canceltags_cmd(update, context):
+    chat,user=update.effective_chat,update.effective_user
+    if not chat or chat.type not in ("group","supergroup"): return
+    if not await _admin(chat.id,user.id,context): await update.effective_message.reply_text("Only group admins can cancel tagging."); return
+    TAG_CANCELLED.add(int(chat.id)); await update.effective_message.reply_text("Cancellation requested.")
+
+async def autocaptcha_cmd(update, context):
+    chat,user=update.effective_chat,update.effective_user
+    if not chat or chat.type not in ("group","supergroup") or not await _admin(chat.id,user.id,context):
+        await update.effective_message.reply_text("Only group admins can change this setting."); return
+    if len(context.args)!=1 or context.args[0].lower() not in ("on","off"):
+        await update.effective_message.reply_text("Usage: /autocaptcha on|off"); return
+    cfg=group_config(chat.id); cfg["captcha_enabled"]=context.args[0].lower()=="on"
+    if cfg["captcha_enabled"]: cfg["auto_approve"]=False
+    save_data(); await update.effective_message.reply_text("Join CAPTCHA is "+("ON" if cfg["captcha_enabled"] else "OFF"))
+
+async def autoapprove_cmd(update, context):
+    chat,user=update.effective_chat,update.effective_user
+    if not chat or chat.type not in ("group","supergroup") or not await _admin(chat.id,user.id,context):
+        await update.effective_message.reply_text("Only group admins can change this setting."); return
+    if len(context.args)!=1 or context.args[0].lower() not in ("on","off"):
+        await update.effective_message.reply_text("Usage: /autoapprove on|off"); return
+    cfg=group_config(chat.id)
+    if context.args[0].lower()=="on" and cfg.get("captcha_enabled",True):
+        await update.effective_message.reply_text("Turn CAPTCHA off first with /autocaptcha off. CAPTCHA takes priority."); return
+    cfg["auto_approve"]=context.args[0].lower()=="on"; save_data()
+    await update.effective_message.reply_text("Auto-approval "+("enabled" if cfg["auto_approve"] else "disabled")+" for this chat.")
+
+
 # -------------------- STARTUP / SHUTDOWN --------------------
 async def post_init(app: Application):
     if API_ID and API_HASH and STRING_SESSION and not API_HASH.startswith("PASTE_") and not STRING_SESSION.startswith("PASTE_"):
@@ -1479,6 +1683,14 @@ def main():
     app.add_handler(CommandHandler("unmute", unmute))
     app.add_handler(CommandHandler("config", config_cmd))
     app.add_handler(CommandHandler("broadcastoptin", broadcast_optin))
+    app.add_handler(CommandHandler("tagall", tagall_cmd))
+    app.add_handler(CommandHandler("utag", utag_cmd))
+    app.add_handler(CommandHandler("atag", atag_cmd))
+    app.add_handler(CommandHandler("tagdelay", tagdelay_cmd))
+    app.add_handler(CommandHandler("canceltags", canceltags_cmd))
+    app.add_handler(CommandHandler("autocaptcha", autocaptcha_cmd))
+    app.add_handler(CommandHandler("autoapprove", autoapprove_cmd))
+    app.add_handler(CommandHandler("channelautoapprove", channelautoapprove_cmd))
 
     app.add_handler(ChatJoinRequestHandler(handle_join_request))
     app.add_handler(CallbackQueryHandler(check_join, pattern=r"^check_join$"))
@@ -1490,6 +1702,8 @@ def main():
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_members))
     app.add_handler(MessageHandler(filters.ChatType.CHANNEL, track_channel))
     app.add_handler(ChatMemberHandler(track_channel, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(ChatMemberHandler(register_chat_on_bot_add, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(ChatMemberHandler(track_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, panel_input))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, moderate_group_message))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, track_group))

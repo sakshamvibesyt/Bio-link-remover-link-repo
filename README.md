@@ -56,3 +56,24 @@ The credentials in the previous source were exposed. This package intentionally 
 - The bot must be an administrator in force-join targets for reliable public membership checks.
 
 The existing config variable names and values are retained. New runtime state is added to `bioguard_data.json` without deleting old keys.
+
+
+## Added systems
+
+### MongoDB TagAll
+Set `MONGODB_URI` in the environment. The bot records members only from Telegram `chat_member` updates received while present; Telegram Bot API does not expose a complete historical member list.
+
+- `/tagall MESSAGE` — saved active members
+- `/utag MESSAGE` — active non-admins
+- `/atag MESSAGE` — active admins
+- `/tagdelay 2` — per-group delay (1–30 seconds)
+- `/canceltags` — cancel current group task
+
+The bot must be an administrator and receive member updates. Tagging sends one mention per message and may still be limited by Telegram flood controls.
+
+### Join-request controls
+- `/autocaptcha on|off` controls CAPTCHA for this chat.
+- `/autoapprove on|off` controls automatic approval. CAPTCHA is on by default and must be turned off before auto-approval can be enabled.
+- The bot needs permission to manage join requests. The success message shows JOIN GROUP when an invite link or public username is available.
+
+For channels, the configured bot owner can use `/channelautoapprove CHANNEL_ID on|off` in the bot private chat. The bot must be an administrator with Manage Join Requests permission in that channel.
