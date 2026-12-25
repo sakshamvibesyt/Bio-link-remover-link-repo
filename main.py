@@ -36,8 +36,8 @@ try:
 except ImportError:
     MongoClient, ASCENDING = None, 1
 
-# Optional MongoDB-backed TagAll configuration; original settings remain untouched.
-MONGODB_URI ="mongodb+srv://BIOLINKREMOVER:BIOLINKREMOVER@cluster0.dctouyj.mongodb.net/"
+# MongoDB settings are declared beside BOT_TOKEN in BOT CONFIG below.
+MONGODB_URI = ""
 TAG_DEFAULT_DELAY = 2
 TAG_MAX_DELAY = 30
 TAG_TASKS = {}
@@ -45,16 +45,23 @@ TAG_CANCELLED = set()
 
 # ==================== BOT CONFIG ====================
 # Keep these variable names. Paste NEW credentials in the placeholders.
-BOT_TOKEN = "9261746924:AAHIr32TSch3hPEQYx1VlrACLJHn5J5Ddzs"
+BOT_TOKEN = "PASTE_NEW_BOTFATHER_TOKEN_HERE"
+MONGO_URL = "PASTE_MONGODB_URL_HERE"  # MongoDB Atlas connection string for TagAll
 OWNER_ID = 9282845729
 BOT_USERNAME = "@BioGuard_Robot"  # existing configured username
 API_ID = 33360675
-API_HASH = "adbbd2f9d5c3f08a1a0e2f41361f38db"
-STRING_SESSION = "BQI4bH4AByoEmCKUrOwmgobdN4UP7frvKta45nZJJdxcl8EE5U2fniWArvN8HaXtxR4A-DuwVl8JuZI7uyoxE7JF2pWcnG3okvQF3inb4vt-uUMh_5HRErwzxz6xMD3EjxkkE-T6T_HLtnOja6H6JLPoslx4Mxs9cfofhz9Tn6pNZStcP_UiLxOkIe-KYKp_roB_SZRW_4URMNHaYNbmbOgkzjshEtRgTpcCRM-FtgNkincDQ72l-j7A9hw1RXpknPko7x2z3tyvqJ8kZOst2hcx6MFi22f_7-FO2sY0YusJLu2p4ZAIQQ52vEELv5-bJTBnyvAN9Rgu0-FUoO0sEdBT5coX_gAAAAIpTPwhAA"
+API_HASH = "PASTE_NEW_API_HASH_HERE"
+STRING_SESSION = "PASTE_NEW_TELETHON_STRING_SESSION_HERE"
 OWNER_URL = "https://t.me/drama_404x"
 UPDATES_URL = "https://t.me/Dramaxabout"
 SUPPORT_URL = "https://t.me/+XinwhTorHMQ5MjJh"
 WELCOME_VIDEO_URL = "https://www.image2url.com/r2/default/videos/1797741596991-3d8b80b7-d822-48ed-9aab-d26fe1101ce3.mp4"
+# Prefer the value pasted here; Render environment variables remain supported too.
+MONGODB_URI = (
+    os.getenv("MONGO_URL", "").strip()
+    or (MONGO_URL.strip() if MONGO_URL and not MONGO_URL.startswith("PASTE_") else "")
+    or os.getenv("MONGODB_URI", "").strip()
+)
 # ==================================================
 
 DATA_FILE = Path("bioguard_data.json")
@@ -1443,6 +1450,8 @@ async def handle_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     await track_group(update, context)
     cfg = group_config(chat.id)
+    for member in (msg.new_chat_members or []):
+        await remember_group_member(chat.id, member, "member", "active")
     if not data["protection"] or not cfg["antibio_link"]:
         return
     for member in (msg.new_chat_members or []):
@@ -1464,6 +1473,15 @@ async def moderate_group_message(update: Update, context: ContextTypes.DEFAULT_T
     if not msg or not chat or not user or chat.type not in ("group", "supergroup"):
         return
     await track_group(update, context)
+    if not user.is_bot:
+        role = "member"
+        try:
+            current_member = await context.bot.get_chat_member(chat.id, user.id)
+            if current_member.status in ("administrator", "creator"):
+                role = "admin"
+        except TelegramError:
+            pass
+        await remember_group_member(chat.id, user, role, "active")
     cfg = group_config(chat.id)
     if not data["protection"] or user.is_bot or user.id in data["whitelist"] or user.id in cfg["approved_users"]:
         return
@@ -1501,40 +1519,82 @@ async def moderate_group_message(update: Update, context: ContextTypes.DEFAULT_T
 
 # ==================== ADVANCED TAGALL + JOIN APPROVAL ====================
 _MONGO_CLIENT = None
+_MONGO_COLLECTION = None
+_MONGO_INDEX_READY = False
 
 def _mongo_collection():
-    global _MONGO_CLIENT
+    global _MONGO_CLIENT, _MONGO_COLLECTION, _MONGO_INDEX_READY
     if MongoClient is None or not MONGODB_URI:
         return None
+    if _MONGO_COLLECTION is not None:
+        return _MONGO_COLLECTION
     if _MONGO_CLIENT is None:
-        _MONGO_CLIENT = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=4000)
-    client = _MONGO_CLIENT
-    db = client.get_default_database() or client["bio_guard"]
+        _MONGO_CLIENT = MongoClient(
+            MONGODB_URI, serverSelectionTimeoutMS=7000, connectTimeoutMS=7000,
+            retryWrites=True, appname="BIO-GUARD-TagAll",
+        )
+    # Do not require a database name in the URI; use bio_guard by default.
+    try:
+        db = _MONGO_CLIENT.get_default_database()
+    except Exception:
+        db = None
+    if db is None:
+        db = _MONGO_CLIENT["bio_guard"]
     col = db["group_members"]
-    col.create_index([("group_id", ASCENDING), ("user_id", ASCENDING)], unique=True)
+    if not _MONGO_INDEX_READY:
+        _MONGO_CLIENT.admin.command("ping")
+        col.create_index([("group_id", ASCENDING), ("user_id", ASCENDING)], unique=True)
+        col.create_index([("group_id", ASCENDING), ("status", ASCENDING)])
+        _MONGO_INDEX_READY = True
+    _MONGO_COLLECTION = col
     return col
 
 def _upsert_member_sync(doc):
     col = _mongo_collection()
-    if col is None: return False
-    col.update_one({"group_id": doc["group_id"], "user_id": doc["user_id"]}, {"$set": doc}, upsert=True)
+    if col is None:
+        return False
+    col.update_one(
+        {"group_id": int(doc["group_id"]), "user_id": int(doc["user_id"])},
+        {"$set": doc}, upsert=True,
+    )
     return True
 
 def _active_members_sync(group_id):
     col = _mongo_collection()
-    return list(col.find({"group_id": int(group_id), "status": "active"})) if col is not None else []
+    if col is None:
+        return []
+    cursor = col.find(
+        {"group_id": int(group_id), "status": "active"},
+        {"_id": 0, "user_id": 1, "username": 1, "first_name": 1, "last_name": 1, "role": 1},
+    ).sort("user_id", ASCENDING)
+    return list(cursor)
+
+def _member_doc(chat_id, user, role="member", status="active"):
+    return {
+        "group_id": int(chat_id), "user_id": int(user.id),
+        "username": user.username or "", "first_name": user.first_name or "",
+        "last_name": user.last_name or "", "role": role, "status": status,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+async def remember_group_member(chat_id, user, role="member", status="active"):
+    if not user or getattr(user, "is_bot", False):
+        return
+    try:
+        await asyncio.to_thread(_upsert_member_sync, _member_doc(chat_id, user, role, status))
+    except Exception:
+        log.exception("Could not save group member %s in MongoDB", getattr(user, "id", "unknown"))
 
 async def track_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cm = update.chat_member
-    if not cm or cm.chat.type not in ("group", "supergroup"): return
-    m = cm.new_chat_member; u = m.user
-    status = m.status; active = status not in ("left", "kicked")
-    doc = {"group_id": int(cm.chat.id), "user_id": int(u.id), "username": u.username or "",
-           "first_name": u.first_name or "", "last_name": u.last_name or "",
-           "role": "admin" if status in ("administrator", "creator") else "member",
-           "status": "active" if active else "inactive", "updated_at": datetime.now(timezone.utc).isoformat()}
-    try: await asyncio.to_thread(_upsert_member_sync, doc)
-    except Exception: log.exception("MongoDB member tracking failed")
+    if not cm or cm.chat.type not in ("group", "supergroup"):
+        return
+    member = cm.new_chat_member
+    user = member.user
+    status = member.status
+    active = status not in ("left", "kicked")
+    role = "admin" if status in ("administrator", "creator") else "member"
+    await remember_group_member(cm.chat.id, user, role, "active" if active else "inactive")
 
 async def _admin(chat_id, user_id, context):
     try: return (await context.bot.get_chat_member(chat_id, user_id)).status in ("administrator", "creator")
@@ -1543,51 +1603,108 @@ async def _admin(chat_id, user_id, context):
 async def _tag_command(update, context, mode="all"):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not chat or chat.type not in ("group", "supergroup"):
-        await msg.reply_text("This command works in groups only."); return
-    if not await _admin(chat.id, user.id, context):
-        await msg.reply_text("Only this group's admins can use TagAll."); return
+        await msg.reply_text("This command works in groups only.")
+        return
+    if not user or not await _admin(chat.id, user.id, context):
+        await msg.reply_text("Only this group's admins can use TagAll.")
+        return
     if not context.args:
-        await msg.reply_text("Usage: /tagall your message"); return
+        await msg.reply_text("Usage: /tagall your message")
+        return
     if not MONGODB_URI or MongoClient is None:
-        await msg.reply_text("TagAll database is not configured. Set MONGODB_URI and install requirements."); return
-    gid=int(chat.id)
+        await msg.reply_text("TagAll database is not configured. Add your MongoDB URL to MONGO_URL below BOT_TOKEN in main.py.")
+        return
+
+    gid = int(chat.id)
     if gid in TAG_TASKS and not TAG_TASKS[gid].done():
-        await msg.reply_text("A tagging task is already running in this group."); return
-    TAG_CANCELLED.discard(gid); supplied=html.escape(" ".join(context.args))
-    delay=int(group_config(gid).get("tag_delay", TAG_DEFAULT_DELAY))
+        await msg.reply_text("A tagging task is already running in this group.")
+        return
+
+    TAG_CANCELLED.discard(gid)
+    supplied = html.escape(" ".join(context.args))
+    delay = max(1, min(TAG_MAX_DELAY, int(group_config(gid).get("tag_delay", TAG_DEFAULT_DELAY))))
+
     async def runner():
-        sent=0
+        sent = 0
         try:
-            members=await asyncio.to_thread(_active_members_sync,gid)
-            if mode=="users": members=[m for m in members if m.get("role")!="admin"]
-            elif mode=="admins": members=[m for m in members if m.get("role")=="admin"]
-            seen=set()
+            members = await asyncio.to_thread(_active_members_sync, gid)
+            if mode == "users":
+                members = [item for item in members if item.get("role") != "admin"]
+            elif mode == "admins":
+                members = [item for item in members if item.get("role") == "admin"]
+
+            # Deduplicate and split into Telegram-safe messages. Mentioning in
+            # batches avoids one-message-per-member spam and stays below limits.
+            unique = {}
             for item in members:
-                if gid in TAG_CANCELLED: break
-                uid=int(item["user_id"])
-                if uid in seen: continue
-                seen.add(uid); name=html.escape(item.get("first_name") or item.get("username") or "Member")
-                mention=f'<a href="tg://user?id={uid}">{name}</a>'
                 try:
-                    await context.bot.send_message(chat_id=gid,text=f"<blockquote>{supplied}</blockquote>\n{mention}",parse_mode=ParseMode.HTML); sent+=1
-                except Exception as exc:
-                    retry=getattr(exc,"retry_after",None)
+                    uid = int(item["user_id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                unique[uid] = item
+
+            if not unique:
+                await context.bot.send_message(
+                    chat_id=gid,
+                    text=("No saved members are available for TagAll yet. MongoDB only learns "
+                          "members after the bot receives their join/member update or they send "
+                          "a message while the bot is present. Existing silent members cannot "
+                          "be enumerated by Telegram's Bot API."),
+                )
+                return
+
+            chunks = []
+            current = []
+            current_len = 0
+            for uid, item in unique.items():
+                name = html.escape(item.get("first_name") or item.get("username") or "Member")
+                mention = f'<a href="tg://user?id={uid}">{name}</a>'
+                if current and (len(current) >= 15 or current_len + len(mention) + 1 > 2800):
+                    chunks.append(current)
+                    current, current_len = [], 0
+                current.append(mention)
+                current_len += len(mention) + 1
+            if current:
+                chunks.append(current)
+
+            total = len(unique)
+            for index, chunk in enumerate(chunks, start=1):
+                if gid in TAG_CANCELLED:
+                    break
+                text = f"<blockquote>{supplied}</blockquote>\n" + " | ".join(chunk)
+                try:
+                    await context.bot.send_message(chat_id=gid, text=text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+                    sent += len(chunk)
+                except TelegramError as exc:
+                    retry = getattr(exc, "retry_after", None)
                     if retry:
-                        await asyncio.sleep(min(int(retry)+1,60))
-                        if gid in TAG_CANCELLED: break
+                        await asyncio.sleep(min(float(retry) + 1, 60))
+                        if gid in TAG_CANCELLED:
+                            break
                         try:
-                            await context.bot.send_message(chat_id=gid,text=f"<blockquote>{supplied}</blockquote>\n{mention}",parse_mode=ParseMode.HTML); sent+=1
-                        except TelegramError: log.warning("Tag failed for %s",uid)
-                    else: log.warning("Tag failed for %s: %s",uid,exc)
-                await asyncio.sleep(delay)
-            await context.bot.send_message(chat_id=gid,text=f"Tagging {'cancelled' if gid in TAG_CANCELLED else 'completed'}. Sent {sent} mentions.")
+                            await context.bot.send_message(chat_id=gid, text=text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+                            sent += len(chunk)
+                        except TelegramError:
+                            log.exception("TagAll batch %s failed in %s", index, gid)
+                    else:
+                        log.exception("TagAll batch %s failed in %s", index, gid)
+                if index < len(chunks) and gid not in TAG_CANCELLED:
+                    await asyncio.sleep(delay)
+
+            status = "cancelled" if gid in TAG_CANCELLED else "completed"
+            await context.bot.send_message(chat_id=gid, text=f"Tagging {status}. Mentioned {sent} of {total} saved members.")
         except Exception:
             log.exception("TagAll task failed")
-            await context.bot.send_message(chat_id=gid,text="Tagging stopped because of a database or Telegram error.")
+            try:
+                await context.bot.send_message(chat_id=gid, text="Tagging stopped because of a database or Telegram error. Check the Render logs and MongoDB URL.")
+            except TelegramError:
+                pass
         finally:
-            TAG_CANCELLED.discard(gid); TAG_TASKS.pop(gid,None)
-    TAG_TASKS[gid]=asyncio.create_task(runner())
-    await msg.reply_text("Tagging started. Use /canceltags to stop it.")
+            TAG_CANCELLED.discard(gid)
+            TAG_TASKS.pop(gid, None)
+
+    TAG_TASKS[gid] = asyncio.create_task(runner())
+    await msg.reply_text("TagAll started. Saved members will be mentioned in batches. Use /canceltags to stop it.")
 
 async def tagall_cmd(u,c): await _tag_command(u,c,"all")
 async def utag_cmd(u,c): await _tag_command(u,c,"users")

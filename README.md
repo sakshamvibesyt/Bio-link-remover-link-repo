@@ -7,9 +7,10 @@ Telegram group protection bot using `python-telegram-bot` and optional Telethon 
 Open `main.py` and set these values in the BOT CONFIG section:
 
 - `BOT_TOKEN`: a newly generated BotFather token
+- `MONGO_URL`: MongoDB Atlas connection string (paste it directly below `BOT_TOKEN`)
 - `API_ID`, `API_HASH`, `STRING_SESSION`: a fresh, authorized Telethon user session for best-effort bio lookup
 
-All configuration is inside `main.py`; environment variables are not required.
+All configuration is inside `main.py`. The bot also accepts `MONGO_URL` or `MONGODB_URI` as Render environment variables; an environment value takes precedence over the in-file placeholder.
 
 ## Bot permissions
 
@@ -62,7 +63,9 @@ The existing config variable names and values are retained. New runtime state is
 ## Added systems
 
 ### MongoDB TagAll
-Set `MONGODB_URI` in the environment. The bot records members only from Telegram `chat_member` updates received while present; Telegram Bot API does not expose a complete historical member list.
+Paste your MongoDB Atlas connection string into `MONGO_URL` directly below `BOT_TOKEN` in `main.py` (or set `MONGO_URL` / `MONGODB_URI` in Render environment variables). The bot stores active members when it receives member-status updates, when users join while the bot is present, and when users send messages. Telegram Bot API does not expose a complete historical member list, so pre-existing silent members cannot be automatically imported.
+
+TagAll mentions are sent in batches of up to 15 users per message to reduce message spam and avoid Telegram's message-length limit. Set `/tagdelay 2` to control the pause between batches.
 
 - `/tagall MESSAGE` — saved active members
 - `/utag MESSAGE` — active non-admins
