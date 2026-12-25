@@ -37,7 +37,7 @@ except ImportError:
     MongoClient, ASCENDING = None, 1
 
 # Optional MongoDB-backed TagAll configuration; original settings remain untouched.
-MONGODB_URI = os.getenv("MONGODB_URI", "")
+MONGODB_URI ="mongodb+srv://BIOLINKREMOVER:BIOLINKREMOVER@cluster0.dctouyj.mongodb.net/"
 TAG_DEFAULT_DELAY = 2
 TAG_MAX_DELAY = 30
 TAG_TASKS = {}
@@ -45,12 +45,12 @@ TAG_CANCELLED = set()
 
 # ==================== BOT CONFIG ====================
 # Keep these variable names. Paste NEW credentials in the placeholders.
-BOT_TOKEN = "PASTE_NEW_BOTFATHER_TOKEN_HERE"
+BOT_TOKEN = "9261746924:AAHIr32TSch3hPEQYx1VlrACLJHn5J5Ddzs"
 OWNER_ID = 9282845729
 BOT_USERNAME = "@BioGuard_Robot"  # existing configured username
 API_ID = 33360675
-API_HASH = "PASTE_NEW_API_HASH_HERE"
-STRING_SESSION = "PASTE_NEW_TELETHON_STRING_SESSION_HERE"
+API_HASH = "adbbd2f9d5c3f08a1a0e2f41361f38db"
+STRING_SESSION = "1BVtsOGcBu5noTRoeqvwuOMPMofq5o-vMjy7vku936TMvftZ3QS6ncek0hLVAZ9fkcY_n0wNyFxmyWSfvCHuYRKEXvaGEF6j2L5rEXPIwWBPsw7vM9plO1jjH7KUsPsSD_hc4OUjTC3F1pTHSKVGA_m-mKFsDTlE3NaN5706AZvVUIOYtKW9WLVZhQiXG2fw5ieYJeMF_IRvDpHnkrMX0gUN0rZK9AjirHAL_cULiwAi3soyvYlxgFt-FMcqvS4-7GWi6cH0xr_OWML7o0nkG9gIX4QV5F39iEYhSmiEpBx5LIkw51K06slko5nzcm_XNhVLxz3zOMygaQkilcJLOgnj7sAAChUs="
 OWNER_URL = "https://t.me/drama_404x"
 UPDATES_URL = "https://t.me/Dramaxabout"
 SUPPORT_URL = "https://t.me/+XinwhTorHMQ5MjJh"
