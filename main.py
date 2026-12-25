@@ -37,7 +37,7 @@ except ImportError:
     MongoClient, ASCENDING = None, 1
 
 # Optional MongoDB-backed TagAll configuration; original settings remain untouched.
-MONGODB_URI = os.getenv("mongodb+srv://BIOLINKREMOVER:BIOLINKREMOVER@cluster0.dctouyj.mongodb.net/", "")
+MONGODB_URI = os.getenv("MONGODB_URI", "")
 TAG_DEFAULT_DELAY = 2
 TAG_MAX_DELAY = 30
 TAG_TASKS = {}
@@ -45,12 +45,12 @@ TAG_CANCELLED = set()
 
 # ==================== BOT CONFIG ====================
 # Keep these variable names. Paste NEW credentials in the placeholders.
-BOT_TOKEN = "9261746924:AAHIr32TSch3hPEQYx1VlrACLJHn5J5Ddzs"
+BOT_TOKEN = "PASTE_NEW_BOTFATHER_TOKEN_HERE"
 OWNER_ID = 9282845729
 BOT_USERNAME = "@BioGuard_Robot"  # existing configured username
 API_ID = 33360675
-API_HASH = "adbbd2f9d5c3f08a1a0e2f41361f38db"
-STRING_SESSION = "mongodb+srv://BIOLINKREMOVER:BIOLINKREMOVER@cluster0.dctouyj.mongodb.net/"
+API_HASH = "PASTE_NEW_API_HASH_HERE"
+STRING_SESSION = "PASTE_NEW_TELETHON_STRING_SESSION_HERE"
 OWNER_URL = "https://t.me/drama_404x"
 UPDATES_URL = "https://t.me/Dramaxabout"
 SUPPORT_URL = "https://t.me/+XinwhTorHMQ5MjJh"
@@ -1603,6 +1603,79 @@ async def autoapprove_cmd(update, context):
         await update.effective_message.reply_text("Turn CAPTCHA off first with /autocaptcha off. CAPTCHA takes priority."); return
     cfg["auto_approve"]=context.args[0].lower()=="on"; save_data()
     await update.effective_message.reply_text("Auto-approval "+("enabled" if cfg["auto_approve"] else "disabled")+" for this chat.")
+
+
+
+async def channelautoapprove_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Configure auto-approval for a channel after verifying the caller is its admin."""
+    msg = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+
+    target_chat_id = None
+    setting = None
+
+    # In the channel itself: /channelautoapprove on|off
+    if chat and chat.type == "channel" and len(context.args) == 1:
+        target_chat_id = int(chat.id)
+        setting = context.args[0].lower()
+    # In private chat: /channelautoapprove CHANNEL_ID on|off
+    elif chat and chat.type == "private" and len(context.args) == 2:
+        try:
+            target_chat_id = int(context.args[0])
+        except (TypeError, ValueError):
+            await msg.reply_text("Invalid channel ID. Example: /channelautoapprove -1001234567890 on")
+            return
+        setting = context.args[1].lower()
+    else:
+        await msg.reply_text(
+            "Usage in channel: /channelautoapprove on|off\\n"
+            "Or in private chat: /channelautoapprove CHANNEL_ID on|off"
+        )
+        return
+
+    if setting not in ("on", "off"):
+        await msg.reply_text("Use on or off.")
+        return
+
+    # Verify the caller is an administrator in the target channel.
+    try:
+        member = await context.bot.get_chat_member(target_chat_id, user.id)
+    except TelegramError:
+        await msg.reply_text(
+            "I could not verify your channel admin status. Make sure the bot is an admin "
+            "in that channel and use its numeric channel ID."
+        )
+        return
+
+    if member.status not in ("administrator", "creator"):
+        await msg.reply_text("Only that channel's administrators can change auto-approval.")
+        return
+
+    # Verify that the bot itself can manage join requests in the target channel.
+    try:
+        bot_member = await context.bot.get_chat_member(target_chat_id, context.bot.id)
+        if bot_member.status != "administrator":
+            await msg.reply_text("The bot must be a channel administrator with Manage Join Requests permission.")
+            return
+        bot_rights = bot_member
+        if hasattr(bot_rights, "can_invite_users") and not bot_rights.can_invite_users:
+            await msg.reply_text("Enable 'Invite Users / Manage Join Requests' for the bot in channel admin permissions.")
+            return
+    except TelegramError:
+        await msg.reply_text("I could not verify the bot's channel permissions. Check its admin access.")
+        return
+
+    settings = data.setdefault("join_request_settings", {})
+    settings[str(target_chat_id)] = {
+        **settings.get(str(target_chat_id), {}),
+        "auto_approve": setting == "on",
+    }
+    save_data()
+    await msg.reply_text(
+        f"Channel auto-approval {'enabled' if setting == 'on' else 'disabled'} "
+        f"for {target_chat_id}."
+    )
 
 
 # -------------------- STARTUP / SHUTDOWN --------------------

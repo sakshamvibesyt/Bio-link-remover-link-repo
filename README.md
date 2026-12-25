@@ -76,4 +76,4 @@ The bot must be an administrator and receive member updates. Tagging sends one m
 - `/autoapprove on|off` controls automatic approval. CAPTCHA is on by default and must be turned off before auto-approval can be enabled.
 - The bot needs permission to manage join requests. The success message shows JOIN GROUP when an invite link or public username is available.
 
-For channels, the configured bot owner can use `/channelautoapprove CHANNEL_ID on|off` in the bot private chat. The bot must be an administrator with Manage Join Requests permission in that channel.
+For channels, a channel admin can use `/channelautoapprove on|off` inside the channel, or `/channelautoapprove CHANNEL_ID on|off` in the bot private chat. The bot must be an administrator with Invite Users / Manage Join Requests permission in that channel.
