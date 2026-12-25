@@ -37,7 +37,7 @@ except ImportError:
     MongoClient, ASCENDING = None, 1
 
 # Optional MongoDB-backed TagAll configuration; original settings remain untouched.
-MONGODB_URI ="mongodb+srv://BIOLINKREMOVER:BIOLINKREMOVER@cluster0.dctouyj.mongodb.net/"
+MONGODB_URI = os.getenv("MONGODB_URI", "")
 TAG_DEFAULT_DELAY = 2
 TAG_MAX_DELAY = 30
 TAG_TASKS = {}
@@ -45,12 +45,12 @@ TAG_CANCELLED = set()
 
 # ==================== BOT CONFIG ====================
 # Keep these variable names. Paste NEW credentials in the placeholders.
-BOT_TOKEN = "9261746924:AAHIr32TSch3hPEQYx1VlrACLJHn5J5Ddzs"
+BOT_TOKEN = "PASTE_NEW_BOTFATHER_TOKEN_HERE"
 OWNER_ID = 9282845729
 BOT_USERNAME = "@BioGuard_Robot"  # existing configured username
 API_ID = 33360675
-API_HASH = "adbbd2f9d5c3f08a1a0e2f41361f38db"
-STRING_SESSION = "1BVtsOGcBu5noTRoeqvwuOMPMofq5o-vMjy7vku936TMvftZ3QS6ncek0hLVAZ9fkcY_n0wNyFxmyWSfvCHuYRKEXvaGEF6j2L5rEXPIwWBPsw7vM9plO1jjH7KUsPsSD_hc4OUjTC3F1pTHSKVGA_m-mKFsDTlE3NaN5706AZvVUIOYtKW9WLVZhQiXG2fw5ieYJeMF_IRvDpHnkrMX0gUN0rZK9AjirHAL_cULiwAi3soyvYlxgFt-FMcqvS4-7GWi6cH0xr_OWML7o0nkG9gIX4QV5F39iEYhSmiEpBx5LIkw51K06slko5nzcm_XNhVLxz3zOMygaQkilcJLOgnj7sAAChUs="
+API_HASH = "PASTE_NEW_API_HASH_HERE"
+STRING_SESSION = "PASTE_NEW_TELETHON_STRING_SESSION_HERE"
 OWNER_URL = "https://t.me/drama_404x"
 UPDATES_URL = "https://t.me/Dramaxabout"
 SUPPORT_URL = "https://t.me/+XinwhTorHMQ5MjJh"
@@ -320,14 +320,20 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
         confirmed.add(str(chat.id))
         confirmations[user_key] = sorted(confirmed)
         save_data()
-        try:
-            await context.bot.send_message(
-                chat_id=user.id,
-                text="📨 <b>PRIVATE FORCE-JOIN REQUEST RECEIVED</b>\n<blockquote>You can continue with the protected group's verification. You do not need to wait for this private request to be approved.</blockquote>",
-                parse_mode=ParseMode.HTML,
-            )
-        except TelegramError:
-            pass
+        # Telegram provides a short-lived private-chat address on join-request
+        # updates. Do not fall back to user.id: it does not grant DM permission.
+        user_chat_id = getattr(request, "user_chat_id", None)
+        if user_chat_id:
+            try:
+                await context.bot.send_message(
+                    chat_id=user_chat_id,
+                    text="📨 <b>PRIVATE FORCE-JOIN REQUEST RECEIVED</b>\n<blockquote>You can continue with the protected group's verification. You do not need to wait for this private request to be approved.</blockquote>",
+                    parse_mode=ParseMode.HTML,
+                )
+            except TelegramError as exc:
+                log.info("Could not DM force-join requester %s: %s", user.id, exc)
+        else:
+            log.info("No temporary DM address for force-join requester %s", user.id)
         log.info("Private force-join request received from %s for %s", user.id, chat.id)
         return
     key = f"{chat.id}:{user.id}"
@@ -344,30 +350,49 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
         except TelegramError:
             log.exception("Group auto-approval failed")
         return
+    # Telegram supplies user_chat_id specifically for contacting a join
+    # requester for a limited period (normally 5 minutes). It is NOT the same
+    # as user.id and must not be replaced with user.id as a DM fallback.
+    user_chat_id = getattr(request, "user_chat_id", None)
     data.setdefault("join_requests", {})[key] = {
         "chat_id": int(chat.id), "user_id": int(user.id),
         "first_name": user.first_name or "User", "username": user.username or "",
         "date": int(datetime.now(timezone.utc).timestamp()), "approved": False,
-        "dm_chat_id": int(request.user_chat_id or user.id),
+        "dm_chat_id": int(user_chat_id) if user_chat_id else None,
         "invite_link": request.invite_link.invite_link if request.invite_link else "",
         "chat_title": chat.title or "the group",
+        "dm_status": "pending" if user_chat_id else "unavailable",
     }
     save_data()
     bot_name = BOT_USERNAME.lstrip("@")
     start_url = f"https://t.me/{bot_name}?start=verify"
-    try:
-        await send_join_verification(int(request.user_chat_id or user.id), user, chat.id, context)
-        log.info("Join verification DM sent to %s for %s", user.id, chat.id)
-    except TelegramError as exc:
-        log.info("Could not DM join requester %s: %s", user.id, exc)
+    if user_chat_id:
         try:
-            await context.bot.send_message(
-                chat_id=chat.id,
-                text=f"{mention_html(user)} — please start BIO GUARD to verify your join request: {start_url}",
-                parse_mode=ParseMode.HTML,
-            )
-        except TelegramError:
-            pass
+            await send_join_verification(int(user_chat_id), user, chat.id, context)
+            data["join_requests"][key]["dm_status"] = "sent"
+            data["join_requests"][key]["dm_sent_at"] = int(datetime.now(timezone.utc).timestamp())
+            save_data()
+            log.info("Join verification DM sent to %s for %s", user.id, chat.id)
+            return
+        except TelegramError as exc:
+            data["join_requests"][key]["dm_status"] = "failed"
+            data["join_requests"][key]["dm_error"] = str(exc)[:300]
+            save_data()
+            log.info("Could not DM join requester %s: %s", user.id, exc)
+    else:
+        log.info("Telegram did not provide user_chat_id for join requester %s", user.id)
+
+    # Fallback only when Telegram did not provide the temporary address or
+    # the DM attempt failed; the requester can then start the bot manually.
+    try:
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text=f"{mention_html(user)} — tap the link and press Start to receive your verification DM: {start_url}",
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError:
+        log.exception("Could not post the join-verification fallback in %s", chat.id)
+
 
 
 async def send_welcome(chat_id: int, user, context: ContextTypes.DEFAULT_TYPE):

@@ -43,11 +43,12 @@ The credentials in the previous source were exposed. This package intentionally 
 
 ## Join-request CAPTCHA verification (new)
 
-- Add BIO GUARD as an administrator in the target group and enable **Invite Users / Manage Join Requests**.
-- Enable join requests on the group's invite link. When a user requests to join, the bot stores the pending request and sends a private welcome/verification flow.
-- The user taps **I AM NOT A ROBOT**, solves the maths CAPTCHA, and the bot approves the original join request.
-- The user must have opened the bot in private at least once. If Telegram blocks the first DM, the bot posts a private-start link in the group; the user must open it and run `/start`.
-- Existing configured welcome sticker/video are reused before the verification button.
+- Add BIO GUARD as an administrator in the target group and grant **Invite Users / Manage Join Requests**.
+- Enable join requests on the group's invite link. Telegram supplies a temporary `user_chat_id` in the join-request update. BIO GUARD uses it to DM the requester directly; the user does **not** need to press `/start` first when this permission is available.
+- Telegram's temporary contact permission is time-limited (normally 5 minutes), so BIO GUARD attempts the DM immediately. It never treats the ordinary `user.id` as permission to initiate a private chat.
+- The DM reuses the configured welcome sticker/video, then shows **I AM NOT A ROBOT**. The user solves the maths CAPTCHA, and BIO GUARD approves the original join request.
+- If Telegram does not provide `user_chat_id`, or the DM is rejected, BIO GUARD posts a private-start deep link in the group as a fallback. The user then opens it and presses `/start`.
+- Keep the bot online and ensure it has join-request management permission. Existing welcome sticker/video and other group features remain configured as before.
 
 ### Force Join behavior
 
